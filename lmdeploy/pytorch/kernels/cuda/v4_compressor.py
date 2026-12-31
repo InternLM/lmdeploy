@@ -10,7 +10,7 @@ from .utils import get_device_props, is_cuda
 PDL_MIN_PREFILL_TOKENS = 4096
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n'])
 def _fill_compress_state_kernel(
     kv_ptr,
     score_ptr,
@@ -109,7 +109,7 @@ def _fill_compress_state_kernel(
     tl.store(score_state_ptrs, score + ape)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_kernel(
     kv_ptr,
     score_ptr,
@@ -392,7 +392,7 @@ def _score_kv_kernel(
             tl.store(out_ptrs, compressed)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_tiled_decode_kernel(
     kv_ptr,
     score_ptr,
@@ -591,7 +591,7 @@ def _score_kv_tiled_decode_kernel(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_tiled_prefill_kernel(
     kv_ptr,
     score_ptr,
@@ -1052,13 +1052,22 @@ def _fast_pow2(x):
     return tl.cast(bits_x, tl.float32, bitcast=True)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=[
+    'ckv_stride_s',
+    'kvc_stride_b',
+    'stride_boff0',
+    'fp8nr_stride_b',
+    'fp8rbf16_stride_b',
+    'fp8sc_stride_b',
+    'kvs_stride_b',
+])
 def _fill_compressed_kv_kernel(
     ckv_ptr,
     kv_cache_ptr,
     cu_q_seqlens_ptr,
     kv_seqlens_ptr,
     block_offsets_ptr,
+    write_floor_ptr,
     ckv_stride_s,
     ckv_stride_d: tl.constexpr,
     kvc_stride_b,
@@ -1088,6 +1097,7 @@ def _fill_compressed_kv_kernel(
     is_decoding: tl.constexpr,
     has_fp8: tl.constexpr,
     has_fp8_simple: tl.constexpr,
+    HAS_WRITE_FLOOR: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
 ):
     group_id = tl.program_id(0)
@@ -1120,9 +1130,18 @@ def _fill_compressed_kv_kernel(
         write_pos = seq_start + (compress_abs - start_pos)
 
     token_pos = p * compress_ratio
+    # The first token of a pair determines ownership, even though the
+    # compressor emits at the second token. Never probe a masked page.
+    if HAS_WRITE_FLOOR:
+        wf = tl.load(write_floor_ptr + batch_id).to(tl.int64)
+        if token_pos < wf:
+            return
     block_idx = token_pos // block_size
     block_off = p % entries_per_block
     phys_block = tl.load(block_offsets_ptr + batch_id * stride_boff0 + block_idx * stride_boff1).to(tl.int64)
+
+    if phys_block < 0:
+        return
 
     # ---- Write to FP8 paged block cache (V4 FlashMLA sparse format) ----
     if has_fp8:
@@ -1296,7 +1315,9 @@ def fill_compressed_kv(
     max_seqlen_q: int,
     fp8_cache: torch.Tensor | None = None,
     kv_scale_cache: torch.Tensor | None = None,
-    ):
+    is_decoding: bool | None = None,
+    write_floor: torch.Tensor | None = None,
+):
     """Write compressed KV entries from compressed_kv into paged caches.
 
     After score_kv produces compressed entries at compression points
@@ -1337,17 +1358,26 @@ def fill_compressed_kv(
         cu_q_seqlens: [B + 1] cumulative query sequence lengths.
         kv_seqlens: [B] total kv sequence lengths (history + new).
         block_offsets: [B, max_blocks] logical-to-physical block index mapping.
-        compress_ratio: compression ratio (4 or 128).
+        compress_ratio: compression ratio (1, 2, 4 or 128).
         block_size: number of original tokens per block (e.g. 128).
         max_seqlen_q: max query seq len (used for prefill grid size).
         fp8_cache: optional [num_blocks, entries_per_block, packed_dim] FP8 cache.
         kv_scale_cache: optional [num_blocks, entries_per_block, 1] FP32 scale cache.
             Required when kv_cache is provided.
+        is_decoding: optional explicit decode flag. When ``None`` (default),
+            preserves the legacy ``compressed_kv.size(0) == B`` heuristic.
+        write_floor: optional [B] minimum writable absolute token position per sequence.
     """
     B = kv_seqlens.size(0)
     head_dim = compressed_kv.size(-1)
+    if write_floor is not None:
+        if (write_floor.shape != (B,) or write_floor.dtype not in (torch.int32, torch.int64)
+                or write_floor.device != compressed_kv.device):
+            raise ValueError('write_floor must be an int32/int64 [B] tensor on the compressed_kv device.')
+        write_floor = write_floor.contiguous()
 
-    is_decoding = compressed_kv.size(0) == B
+    if is_decoding is None:
+        is_decoding = compressed_kv.size(0) == B
 
     GROUP_SIZE = 128
 
@@ -1362,6 +1392,7 @@ def fill_compressed_kv(
 
     _fill_compressed_kv_kernel[grid](
         compressed_kv, targets.kv_cache, cu_q_seqlens, kv_seqlens, block_offsets,
+        write_floor if write_floor is not None else kv_seqlens,
         *compressed_kv.stride(),
         *targets.kv_cache.stride(),
         *block_offsets.stride(),
@@ -1379,6 +1410,7 @@ def fill_compressed_kv(
         is_decoding=is_decoding,
         has_fp8=targets.has_fp8,
         has_fp8_simple=targets.has_fp8_simple,
+        HAS_WRITE_FLOOR=write_floor is not None,
         GROUP_SIZE=GROUP_SIZE,
         num_warps=4,
     )

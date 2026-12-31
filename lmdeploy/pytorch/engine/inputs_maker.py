@@ -6,6 +6,7 @@ build tensor fields for full-batch ``ModelInputs``; ``InputsMakerAsync`` is the
 coordinator that chooses prefill/chunk/decode work, attaches per-forward
 metadata, dispatches it to the executor, and updates local running state.
 """
+import asyncio
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -146,6 +147,14 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    enable_metrics: bool = False
+    internal_prefill_checkpoint_stride: int = 0
+    engram_prefix_lookback: int = 0
+    engram_prefix_pad_id: int = 0
+    swa_alignment: int = 0
+    swa_window_size: int = 0
+    hot_swa_enabled: bool = False
+    swa_allow_approx_in_exact: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -160,6 +169,7 @@ class InputsMakerConfig:
                                 f'or None, but got {prefill_interval!r}')
             kwargs['prefill_interval'] = prefill_interval
         return InputsMakerConfig(
+            enable_metrics=getattr(engine.engine_config, 'enable_metrics', False),
             spec_decoding=engine.specdecode_config is not None,
             max_batches=cache_config.max_batches,
             max_prefill_token_num=cache_config.max_prefill_token_num,
@@ -177,8 +187,15 @@ class InputsMakerConfig:
             interleaved_prefill_tokens=0 if single_prefill else max(0, _envs.interleaved_prefill_tokens),
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
+            engram_prefix_lookback=getattr(model_config, 'engram_prefix_lookback', 0),
+            engram_prefix_pad_id=getattr(model_config, 'engram_prefix_pad_id', 0),
+            swa_alignment=getattr(cache_config, 'swa_alignment', 0),
+            swa_window_size=getattr(cache_config, 'swa_window_size', 0),
+            hot_swa_enabled=getattr(cache_config, 'hot_swa_enabled', False),
+            swa_allow_approx_in_exact=getattr(cache_config, 'swa_allow_approx_in_exact', False),
             enable_replayssm=model_config.enable_replayssm,
             prefill_checkpoint_planner=getattr(cache_config, 'prefill_checkpoint_planner', None),
+            internal_prefill_checkpoint_stride=int(getattr(cache_config, 'internal_prefill_checkpoint_stride', 0) or 0),
             **kwargs,
         )
 
@@ -218,6 +235,7 @@ class LongContextChunker:
         self.seq = seq
         self.next_step = seq.num_history_ids
         self.paging_epoch = getattr(seq, '_paging_epoch', 0)
+        self.entry_step = self.next_step
 
         input_mm = seq.get_input_multimodals()
         # Only remaining multimodals are emitted by next_chunk_size().
@@ -254,6 +272,7 @@ class LongContextChunker:
         self.multimodals: MultiModalInputs = defaultdict(list)
         self.next_step: int = 0
         self.paging_epoch: int | None = None
+        self.entry_step = 0
         self.max_prefill_num: int = self.max_prefill_token_num
         self.has_multimodal = False
 
@@ -454,7 +473,8 @@ class _ForwardInputsTask:
         if (connector_enabled and result.inputs is not None
                 and not result.inputs.is_decoding and not result.inputs.is_dummy):
             connector_token_lens = self._get_connector_token_lens(result.inputs)
-            if connector_token_lens and maker.config.is_ssm:
+            cache_cfg = getattr(self.scheduler, 'cache_config', None)
+            if connector_token_lens and getattr(cache_cfg, 'has_store_checkpoints', False):
                 connector_state_ids = tuple(result.inputs.state_offsets.tolist())
         if connector_enabled and maker.compact_state_manager is not None:
             # Compact saves must name the actual producer reserved by binding,
@@ -472,10 +492,15 @@ class _ForwardInputsTask:
             if state_copies:
                 cache_inputs = result.cache_inputs or CacheCheckpointInputs()
                 src, dst = _make_state_checkpoint_copy_plan(state_copies)
+                end_offsets = cache_inputs.state_save_end_offsets
                 if cache_inputs.state_save_plan is not None:
                     prev_src, prev_dst = cache_inputs.state_save_plan
                     src, dst = prev_src + src, prev_dst + dst
-                result.cache_inputs = replace(cache_inputs, state_save_plan=(src, dst))
+                if end_offsets is not None:
+                    end_offsets = end_offsets + (0, ) * len(state_copies)
+                result.cache_inputs = replace(cache_inputs,
+                                              state_save_plan=(src, dst),
+                                              state_save_end_offsets=end_offsets)
         if result.is_empty():
             return None
         return self._build_payload()
@@ -711,7 +736,23 @@ class _ForwardInputsTask:
             'Non-final chunks must use exclusive chunk inputs, not full prefill')
         maker = self.maker
         inputs = maker.create_model_inputs(seqs, True)
-        cache_inputs = maker._prepare_prefill_cache_inputs(seqs)
+        has_internal_stride = (
+            getattr(maker, 'compact_state_manager', None) is None
+            and any(getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0) for seq in seqs)
+        )
+        if has_internal_stride:
+            planned_steps: list[int] = []
+            for seq in seqs:
+                if getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0):
+                    plan = plan_long_context_chunk(seq, seq.num_token_ids, include_multimodals=False)
+                    planned_steps.append(plan.checkpoint_step)
+                else:
+                    planned_steps.append(seq.num_valid_ids)
+            cache_inputs = maker._prepare_prefill_cache_inputs(
+                seqs, save_steps=tuple(planned_steps), model_inputs=inputs
+            )
+        else:
+            cache_inputs = maker._prepare_prefill_cache_inputs(seqs)
         delta, valid_seqs, _ = maker.create_model_inputs_delta_valid_only()
         maker.running_seqs = valid_seqs
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(seqs, inputs)
@@ -723,8 +764,19 @@ class _ForwardInputsTask:
                             multimodals: 'MultiModalInputs|None'):
         maker = self.maker
         inputs = maker.create_model_inputs_long_context(running[0], chunk_size, multimodals)
-        save_step = running[0].num_history_ids + chunk_size
-        cache_inputs = maker._prepare_prefill_cache_inputs(running, save_steps=(save_step, ))
+        seq = running[0]
+        has_internal_stride = (
+            getattr(maker, 'compact_state_manager', None) is None
+            and bool(getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0))
+        )
+        if has_internal_stride:
+            plan = plan_long_context_chunk(seq, chunk_size, include_multimodals=False)
+            cache_inputs = maker._prepare_prefill_cache_inputs(
+                running, save_steps=(plan.checkpoint_step, ), model_inputs=inputs
+            )
+        else:
+            save_step = seq.num_history_ids + chunk_size
+            cache_inputs = maker._prepare_prefill_cache_inputs(running, save_steps=(save_step, ))
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(running, inputs)
         return inputs, extra_inputs, cache_inputs
 
@@ -988,6 +1040,134 @@ class InputsMakerAsync:
             return torch.int32
         return torch.int64
 
+    def _set_swa_prefill(self, inputs: ModelInputs, messages: 'SeqList') -> None:
+        alignment = getattr(self.config, 'swa_alignment', 0)
+        if not alignment:
+            return
+        from lmdeploy.pytorch.paging.block_trie.hot_swa import requires_exact
+        inputs.swa_force_exact = any(requires_exact(seq, self.config.swa_allow_approx_in_exact) for seq in messages)
+        floors = [seq.prefix_cache.swa_write_floor for seq in messages]
+        lengths = inputs.swa_q_lengths = tuple(inputs.seq_length.tolist())
+        starts = inputs.swa_start_pos = tuple(seq.num_history_ids for seq in messages)
+        read_floors = [seq.prefix_cache.swa_kv_floor for seq in messages]
+        window = getattr(self.config, 'swa_window_size', 0) or alignment
+        inputs.swa_sum_uncompressed_kv = sum(
+            q + min(max(h - f, 0), window) for q, h, f in zip(lengths, starts, read_floors))
+        chunker = getattr(self, 'long_context_chunker', None)
+
+        def first_chunk(seq):
+            if getattr(chunker, 'seq', None) is seq:
+                return chunker.entry_step == seq.num_history_ids
+            return not getattr(inputs, 'is_chunk', False) or getattr(inputs, 'is_first_chunk', False)
+
+        for seq, start, floor in zip(messages, starts, floors):
+            pc = seq.prefix_cache
+            restored = (floor or pc.swa_kv_floor or pc.hot_swa_restore is not None
+                        or getattr(getattr(pc, 'restore', None), 'is_selected', False))
+            if restored and first_chunk(seq) and (start | floor) & 1:
+                raise ValueError('Ratio-2 prefix restore requires even start_pos and write_floor.')
+        if any(floors):
+            inputs.swa_write_floor = torch.tensor(floors, dtype=torch.int32)
+            inputs.swa_kv_floor = torch.tensor(read_floors, dtype=torch.int32)
+            inputs.swa_skip_lengths = tuple(min(q, max(0, floor - seq.num_history_ids))
+                                            for seq, q, floor in zip(messages, lengths, floors))
+        decoder_starts = [seq.prefix_cache.swa_decoder_start for seq in messages]
+        if any(decoder_starts):
+            inputs.swa_decoder_start = torch.tensor(decoder_starts, dtype=torch.int32)
+        if self.config.hot_swa_enabled:
+            # Chunk flags are finalized by the scheduling task after construction.
+            # The active chunker already knows the first step, including on the last chunk.
+            positions = []
+            for seq in messages:
+                pc = seq.prefix_cache
+                if first_chunk(seq) or pc.swa_prefill_entry_pos < 0:
+                    entry = pc.swa_prefill_entry_pos = int(seq.num_history_ids)
+                    pc.swa_prefill_live_ring = not pc.swa_prefill_inflight and (
+                        pc.hot_swa_restore is not None
+                        or (entry > 0 and seq.logical_state >= 0 and pc.match_start_step == entry))
+                    end = max(seq.input_end_pos, seq.num_valid_ids)
+                    step = max(0, end - 1) // alignment * alignment
+                    covered = entry <= step - alignment or (pc.swa_prefill_live_ring and entry <= step)
+                    pc.swa_prefill_attach_step = step if covered else 0
+                positions.append(pc.swa_prefill_attach_step)
+            inputs.swa_attach_pos = torch.tensor(positions, dtype=torch.int64)
+
+    @staticmethod
+    def _plan_hot_swa(hot, running, inputs, carrier):
+        flush = tuple(hot.pending)
+        restores, commits, writes, seeds = [], [], [], []
+        if inputs is not None and inputs.swa_attach_pos is not None and not inputs.is_dummy:
+            final = not inputs.is_chunk or inputs.is_last_chunk
+            seed_pos = []
+            for row, (seq, step) in enumerate(zip(running, inputs.swa_attach_pos.tolist(), strict=True)):
+                pc = seq.prefix_cache
+                valid = 0 < step <= seq.num_valid_ids and step == pc.swa_prefill_attach_step
+                if final and valid and getattr(inputs, 'swa_q_lengths', None) is not None:
+                    valid = step <= seq.num_history_ids + inputs.swa_q_lengths[row]
+                seed = (valid and (not inputs.is_chunk or inputs.is_first_chunk)
+                        and pc.swa_prefill_live_ring and pc.hot_swa_restore is None
+                        and step - hot.trie.swa_config.swa_alignment < pc.swa_prefill_entry_pos <= step)
+                seed_pos.append(step if seed else 0)
+                runtime = int(seq.logical_state)
+                if pc.hot_swa_restore is not None:
+                    slot, boundary, _ = pc.hot_swa_restore
+                    restores.append((slot, runtime, boundary))
+                    if valid and step == boundary:
+                        seeds.append(restores[-1])
+                    pc.hot_swa_restore = None  # dispatch plan now owns the pin
+                if valid:
+                    writes.append(runtime)
+                    if final:
+                        pair = hot.reserve(seq, step, prefill=True)
+                        if pair is not None:
+                            commits.append(pair)
+            inputs.swa_seed_replica = any(seed_pos)
+            inputs.swa_seed_pos = torch.tensor(seed_pos, dtype=torch.int64) if inputs.swa_seed_replica else None
+        if not (flush or restores or commits or writes):
+            return carrier
+        plan = replace(carrier or CacheCheckpointInputs(), hot_swa_flush_plan=flush,
+                       hot_swa_restore_plan=tuple(restores), hot_swa_commit_plan=tuple(commits),
+                       hot_swa_write_slots=tuple(writes), hot_swa_seed_plan=tuple(seeds))
+        hot.pending.clear()
+        return plan
+
+    def _set_engram_prefix(self, inputs: ModelInputs, messages: 'SeqList') -> None:
+        """Seed each prefill chunk from absolute history, including partially
+        overlapping images."""
+        width = getattr(self.config, 'engram_prefix_lookback', 0)
+        if width <= 0:
+            return
+        ids = np.full((len(messages), width), getattr(self.config, 'engram_prefix_pad_id', 0), dtype=np.int32)
+        lengths = np.zeros(len(messages), dtype=np.int32)
+        image_mask = np.zeros_like(ids, dtype=np.bool_)
+        for b, seq in enumerate(messages):
+            start = seq.num_history_ids
+            if start == 0:
+                continue
+            first = max(0, start - width)
+            lengths[b] = start - first
+            ids[b, width - lengths[b]:] = seq.history_cache[first:start]
+            # Full payload token types take precedence over coarse PD spans.
+            covered = np.zeros(width, dtype=np.bool_)
+            for image in seq.history_multimodals.multimodals.get('image', ()):
+                lo, hi = max(first, image.start), min(start, image.end)
+                if lo >= hi:
+                    continue
+                types = (getattr(image, 'meta', None) or {}).get('token_types')
+                region = slice(width + lo - start, width + hi - start)
+                covered[region] = True
+                image_mask[b, region] = (True if types is None else
+                                         np.asarray(types[lo - image.start:hi - image.start]) >= 0)
+            for span in getattr(getattr(seq, 'prefix_cache', None), 'multimodal_spans', ()):
+                if span.modality == 'image':
+                    lo, hi = max(first, span.start), min(start, span.end)
+                    if lo < hi:
+                        region = slice(width + lo - start, width + hi - start)
+                        image_mask[b, region] |= ~covered[region]
+        inputs.engram_prefix_ids = torch.from_numpy(ids)
+        inputs.engram_prefix_len = torch.from_numpy(lengths)
+        inputs.engram_prefix_image_mask = torch.from_numpy(image_mask)
+
     def _set_adapter_ids(self, model_inputs: ModelInputs, messages: 'SeqList'):
         """Set adapter ids to model inputs."""
         if self.adapter_manager.num_adapters() <= 1:
@@ -1036,7 +1216,8 @@ class InputsMakerAsync:
 
     def _ssm_prefix_cache_enabled(self):
         """Check whether this input maker emits SSM checkpoint operations."""
-        return self.config.is_ssm and self.config.enable_prefix_caching
+        return (self.config.is_ssm and self.config.enable_prefix_caching
+                and not getattr(getattr(self, 'scheduler', None), 'hot_swa', None))
 
     def _bind_compact_state(self, payload, *, connector_token_lens=None):
         """Bind final CPU metadata, then take exact whole-forward owner holds.
@@ -1320,7 +1501,8 @@ class InputsMakerAsync:
 
     def _prepare_prefill_cache_inputs(self,
                                       messages: 'SeqList',
-                                      save_steps: tuple[int, ...] | None = None):
+                                      save_steps: tuple[int, ...] | None = None,
+                                      model_inputs: ModelInputs | None = None):
         """Acquire and reserve one-forward prefill checkpoint operations."""
         if not self._ssm_prefix_cache_enabled():
             if (self.compact_state_manager is None
@@ -1350,13 +1532,56 @@ class InputsMakerAsync:
         kv_restore_plan, state_restore_plan = self._prepare_prefill_cache_restore(messages)
         kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps)
 
+        state_save_end_offsets: tuple[int, ...] | None = None
+        if (state_save_plan is not None and model_inputs is not None and any(
+                getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0)
+                for seq in messages)):
+            bsz = len(messages)
+            dst_slots = torch.full((bsz, ), -1, dtype=torch.int64)
+            save_offsets = torch.zeros((bsz, ), dtype=torch.int64)
+            end_offsets_list: list[int] = []
+            has_internal = False
+            q_lens = [int(v) for v in model_inputs.seq_length.tolist()]
+            hist_lens = [int(v) for v in model_inputs.history_lengths.tolist()]
+            for idx, seq in enumerate(messages):
+                pending = getattr(getattr(seq, 'prefix_cache', None), 'pending_save', None)
+                if pending is None or not pending.is_pending:
+                    continue
+                q_len = q_lens[idx]
+                hist_len = hist_lens[idx]
+                seq_end = hist_len + q_len
+                save_step = int(pending.step)
+                tail_delta = seq_end - save_step
+                if tail_delta < 0 or tail_delta >= q_len:
+                    raise ValueError(
+                        f'Invalid internal prefill checkpoint offset: save_step={save_step}, '
+                        f'history={hist_len}, q_len={q_len}.'
+                    )
+                end_offsets_list.append(tail_delta)
+                if tail_delta > 0:
+                    has_internal = True
+                    dst_slots[idx] = int(pending.slot)
+                    save_offsets[idx] = save_step - hist_len
+            if has_internal:
+                if len(end_offsets_list) != len(state_save_plan[0]):
+                    raise ValueError(
+                        'Internal prefill checkpoint plan length mismatch: '
+                        f'got {len(end_offsets_list)} pending saves for {len(state_save_plan[0])} planned entries.'
+                    )
+                state_save_end_offsets = tuple(end_offsets_list)
+                model_inputs.state_save_dst_slots = dst_slots
+                model_inputs.state_save_offsets = save_offsets
+                if getattr(self.config, 'swa_alignment', 0):
+                    model_inputs.swa_save_offsets = tuple(save_offsets.tolist())
+
         if (kv_restore_plan is None and kv_save_plan is None and state_restore_plan is None
                 and state_save_plan is None):
             return None
         return CacheCheckpointInputs(kv_restore_plan=kv_restore_plan,
                                      kv_save_plan=kv_save_plan,
                                      state_restore_plan=state_restore_plan,
-                                     state_save_plan=state_save_plan)
+                                     state_save_plan=state_save_plan,
+                                     state_save_end_offsets=state_save_end_offsets)
 
     def _make_decode_cache_inputs(self, valid_seqs: 'SeqList', delta: ModelInputsDelta | None):
         """Keep direct compact outputs for the absolute-interval AR policy.
@@ -1437,7 +1662,12 @@ class InputsMakerAsync:
             model_metas=model_metas,
         )
         if is_prefill:
+            model_inputs.merge_into_decode = any(
+                getattr(getattr(seq, 'sampling_param', None), 'max_new_tokens', 1) > 0 for seq in messages)
+            self._set_engram_prefix(model_inputs, messages)
+            self._set_swa_prefill(model_inputs, messages)
             model_inputs = fill_logits_indices(model_inputs, messages, [len(ids) for ids in token_ids])
+        model_inputs.may_cross_swa_boundary = is_decoding and self._may_cross_swa_boundary(messages, max_q_seqlen)
 
         # adapters
         self._set_adapter_ids(model_inputs, messages)
@@ -1497,9 +1727,13 @@ class InputsMakerAsync:
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
             is_chunk=True,
+            may_cross_swa_boundary=False,
+            merge_into_decode=getattr(getattr(seq, 'sampling_param', None), 'max_new_tokens', 1) > 0,
             prefill_next_token_ids=(torch.as_tensor(seq.token_ids[chunk_size:chunk_size + 1])
                                     if seq.prefill_input_shift else None),
         )
+        self._set_engram_prefix(model_inputs, [seq])
+        self._set_swa_prefill(model_inputs, [seq])
         model_inputs = fill_logits_indices(model_inputs, [seq], [chunk_size])
 
         # adapters
@@ -1524,6 +1758,14 @@ class InputsMakerAsync:
             model_inputs.mrope_pos_ids = mrope_pos_ids
 
         return model_inputs
+
+    def _may_cross_swa_boundary(self, seqs, max_q: int) -> bool:
+        align = getattr(getattr(self, 'config', None), 'swa_alignment', 0)
+        # The host history can lag the worker by one prefetched verify.
+        return bool(align and any(
+            seq.num_history_ids % align + 2 * max_q >= align
+            or (getattr(seq, 'num_token_ids', 0) > max_q and seq.num_valid_ids % align + max_q >= align)
+            for seq in seqs))
 
     @torch.inference_mode()
     @record_function('create_model_inputs_delta')
@@ -1575,6 +1817,7 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=num_ignored_history,
+            may_cross_swa_boundary=self._may_cross_swa_boundary(valid_seqs, max_q_seqlen),
         )
         return output, valid_seqs, invalid_seqs
 
@@ -1615,6 +1858,7 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=None,
+            may_cross_swa_boundary=self._may_cross_swa_boundary(valid_seqs, max_q_seqlen),
         )
 
         return output, valid_seqs, invalid_seqs
@@ -1625,7 +1869,11 @@ class InputsMakerAsync:
         if not is_decoding and inputs.is_chunk:
             if self.long_context_chunker.enabled() and running == [self.long_context_chunker.seq]:
                 # long context chunk does not need to update running seqs
-                self.long_context_chunker.update_step(inputs)
+                if (not getattr(self.config, 'swa_alignment', 0)
+                        or self.long_context_chunker.seq.status == MessageStatus.RUNNING):
+                    self.long_context_chunker.update_step(inputs)
+                else:
+                    self.long_context_chunker.clear()
                 return
             if not getattr(inputs, 'is_last_chunk', True):
                 return
@@ -1714,6 +1962,30 @@ class InputsMakerAsync:
         if pending_last_chunk:
             return True
 
+        ssm_prefix_cache = (
+            bool(getattr(self.config, 'internal_prefill_checkpoint_stride', 0))
+            and getattr(self.config, 'enable_prefix_caching', False)
+        )
+        if ssm_prefix_cache:
+            eff_interval = (
+                max(2, self.config.prefill_interval // 4)
+                if getattr(self, 'spec_decoding', False)
+                else self.config.prefill_interval
+            )
+            if self._decode_count >= eff_interval:
+                return True
+            num_active = scheduler.num_ready() + scheduler.num_running()
+            max_batches = self.config.max_batches
+            num_waiting = len(scheduler.waiting)
+            if num_active < min(16, max_batches * 0.5) or num_waiting >= max(8, int(max_batches * 0.25)):
+                return True
+            # Steady-state decode protection: waiting seq.num_token_ids is a raw
+            # pre-trie-match length (often 30K-245K when >90% is cached), so wait
+            # until _decode_count reaches eff_interval to coalesce waiting turns.
+            if not self._interleaved_prefill_enabled():
+                self._decode_count += 1
+            return False
+
         # force prefill if too many consecutive decode rounds
         if self._decode_count >= self.config.prefill_interval:
             return True
@@ -1749,8 +2021,11 @@ class InputsMakerAsync:
         self.scheduler.resume_completed_migrations()
         prefill = self.do_prefill()
         forward_inputs = self._make_forward_inputs(prefill, enable_empty)
+        hot = self.scheduler.hot_swa if getattr(self.config, 'hot_swa_enabled', False) else None
         if forward_inputs is None:
-            return None, None
+            if not hot or not hot.pending:
+                return None, None
+            forward_inputs = dict(running=[], inputs=None, delta=None, kv_connector_metadata=None, cache_inputs=None)
         next_running = forward_inputs.pop('running')
         inputs = forward_inputs['inputs']
         if (inputs is not None and not inputs.is_dummy and (not inputs.is_chunk or inputs.is_last_chunk)
@@ -1768,6 +2043,19 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
+        width = 0
+        if hot is not None and hot.index.capacity:
+            forward_inputs['cache_inputs'] = self._plan_hot_swa(
+                hot, next_running, inputs, forward_inputs['cache_inputs'])
+            if inputs is None and forward_inputs['delta'] is not None:
+                width = forward_inputs['delta'].max_q_seqlen
+                for seq in next_running:
+                    seq.prefix_cache.swa_inflight_tokens += width
+        swa_prefill = (getattr(self.config, 'swa_alignment', 0) and inputs is not None
+                       and not inputs.is_dummy and not getattr(inputs, 'is_decoding', False))
+        if swa_prefill:
+            for seq in next_running:
+                seq.prefix_cache.swa_prefill_inflight += 1
         if next_running and (getattr(self.config, 'role', None) == EngineRole.Decode
                              or self.compact_state_manager is not None):
             # Session cancellation can run during forward_async. The new
@@ -1775,15 +2063,32 @@ class InputsMakerAsync:
             forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
             forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
-        trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
+        observe = TRACE_ENABLED or getattr(self.config, 'enable_metrics', False)
+        trace_batch = begin_prefill(next_running, inputs, observe=observe)
         try:
-            await self.executor.forward_async(forward_inputs)
+            receipt = await self.executor.forward_async(forward_inputs)
         except BaseException as exc:
             # Failed/cancelled dispatch cannot establish a retained table.
             # Its physical holds still require the existing worker drain.
+            uncertain = getattr(self.executor, 'may_partially_submit', False) is True
+            if swa_prefill and not uncertain:
+                for seq in next_running:
+                    pc = seq.prefix_cache
+                    pc.swa_prefill_inflight = max(0, pc.swa_prefill_inflight - 1)
             self._last_compact_decode_banks = None
+            if hot is not None:
+                plan = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
+                hot.rollback_dispatch(plan.hot_swa_commit_plan, plan.hot_swa_restore_plan, plan.hot_swa_flush_plan,
+                                      running=next_running, width=width,
+                                      uncertain=uncertain)
             discard_prefill(trace_batch, 'submit', type(exc).__name__)
             raise
+        if hot is not None and (carrier := forward_inputs['cache_inputs']) is not None:
+            if asyncio.isfuture(receipt):
+                # Driver-only metadata. Do not mutate a worker's input dict.
+                forward_inputs = dict(forward_inputs, hot_swa_receipt=receipt)
+            else:
+                hot.dispatched(carrier.hot_swa_flush_plan + carrier.hot_swa_commit_plan, carrier.hot_swa_restore_plan)
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)

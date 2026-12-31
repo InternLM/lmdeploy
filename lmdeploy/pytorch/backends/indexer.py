@@ -52,3 +52,39 @@ class V4IndexerBuildSpec(BuildSpec[V4IndexerImpl]):
     compress_ratio: int
     num_heads: int
     head_dim: int
+
+
+class V41IndexerImpl(ABC):
+    """Select logical compressed cache entries, optionally using candidate
+    blocks."""
+
+    _tp_shard_allowed: bool | None = None
+
+    @abstractmethod
+    def forward(self, q, weights, index_k_cache, meta, candidate_blocks=None, *, pre_sharded=False):
+        raise NotImplementedError
+
+    def get_prefill_tp_shard_spec(self, total_tokens, meta, device, candidate_blocks=None):
+        return None
+
+    def warmup_prefill(self, device):
+        """Prepare optional MQA kernels."""
+
+    def supports_prefill_contig_mqa(self, device) -> bool:
+        return False
+
+    def supports_candidate_wgmma_mqa(self, device) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class V41IndexerBuildSpec(BuildSpec[V41IndexerImpl]):
+    index_topk: int
+    compress_ratio: int
+    num_heads: int
+    head_dim: int
+    is_candidate_source: bool = False
+    uses_candidates: bool = False
+    candidate_topk_blocks: int = 2048
+    candidate_block_size: int = 8
+    deterministic: bool = False

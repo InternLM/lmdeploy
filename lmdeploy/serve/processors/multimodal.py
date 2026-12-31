@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
-from typing import Any, Literal
+from typing import Any
 
 import PIL
 
@@ -238,7 +238,7 @@ class MultimodalProcessor:
                                do_preprocess: bool,
                                adapter_name: str | None = None,
                                tools: list[object] | None = None,
-                               reasoning_effort: Literal['low', 'medium', 'high', 'max'] | None = None,
+                               reasoning_effort: str | int | None = None,
                                chat_template_kwargs: dict | None = None,
                                media_io_kwargs: dict[str, Any] | None = None,
                                mm_processor_kwargs: dict[str, Any] | None = None,
@@ -410,10 +410,34 @@ class MultimodalProcessor:
                                      do_preprocess: bool,
                                      adapter_name: str,
                                      tools: list[object] | None = None,
-                                     reasoning_effort: Literal['low', 'medium', 'high', 'max'] | None = None,
+                                     reasoning_effort: str | int | None = None,
                                      chat_template_kwargs: dict | None = None,
                                      **kwargs):
-        """Process text-only prompt and return prompt string and input_ids."""
+        """Keep small strings inline and move chat rendering and encoding off
+        the event loop."""
+        args = (
+            prompt,
+            do_preprocess,
+            adapter_name,
+            tools,
+            reasoning_effort,
+            chat_template_kwargs,
+            kwargs.get('need_prompt_text', True),
+        )
+        if isinstance(prompt, list) or len(prompt) >= 2048 or tools or chat_template_kwargs:
+            return await asyncio.to_thread(self._encode_text_prompt, *args)
+        return self._encode_text_prompt(*args)
+
+    def _encode_text_prompt(
+        self,
+        prompt,
+        do_preprocess,
+        adapter_name,
+        tools,
+        reasoning_effort,
+        chat_template_kwargs,
+        need_prompt_text: bool = True,
+    ):
         if do_preprocess:
             # use adapter's chat template if possible
             chat_template = self.chat_template
@@ -423,11 +447,15 @@ class MultimodalProcessor:
             chat_template = BaseChatTemplate()
         chat_template_kwargs = dict(chat_template_kwargs or {})
         if isinstance(prompt, list):
-            # Both native encoders use part boundaries when rendering messages.
-            # Explicit template overrides retain the string-content contract.
-            preserve_parts = (isinstance(chat_template, HFChatTemplate)
-                              and (chat_template.is_glm5_next or chat_template.uses_qwen4_encoder)
-                              and chat_template_kwargs.get('chat_template') is None)
+            # GLM-5.3, DeepSeek-V4.1, and Qwen4 render structured content parts
+            # directly instead of pre-joining them with "\n". Explicit
+            # request-level overrides retain the string-content input contract.
+            preserve_parts = (
+                ((isinstance(chat_template, HFChatTemplate)
+                  and (chat_template.is_glm5_next or chat_template.uses_qwen4_encoder))
+                 or getattr(chat_template, 'preserves_content_parts', False))
+                and chat_template_kwargs.get('chat_template') is None
+            )
             prompt = [self.merge_message_content(msg, preserve_content_parts=preserve_parts) for msg in prompt]
         template_reasoning_effort = reasoning_effort
         if template_reasoning_effort is None:
@@ -437,7 +465,7 @@ class MultimodalProcessor:
         if isinstance(chat_template, HFChatTemplate) and chat_template.uses_qwen4_encoder:
             ids = chat_template.encode_qwen4_messages(
                 prompt, tools=tools, reasoning_effort=template_reasoning_effort, **chat_template_kwargs)
-            need_prompt = kwargs.get('need_prompt_text', True)
+            need_prompt = need_prompt_text
             if not need_prompt:
                 from lmdeploy.utils import REQUEST_LOG_LEVEL, get_logger
                 if get_logger('lmdeploy').isEnabledFor(REQUEST_LOG_LEVEL):
@@ -459,7 +487,7 @@ class MultimodalProcessor:
                                            do_preprocess: bool,
                                            adapter_name: str,
                                            tools: list[object] | None = None,
-                                           reasoning_effort: Literal['low', 'medium', 'high', 'max'] | None = None,
+                                           reasoning_effort: str | int | None = None,
                                            chat_template_kwargs: dict | None = None,
                                            media_io_kwargs: dict[str, Any] | None = None,
                                            mm_processor_kwargs: dict[str, Any] | None = None,
@@ -492,12 +520,13 @@ class MultimodalProcessor:
                 and chat_template_kwargs.get('chat_template') is not None):
             messages = chat_template.prepare_multimodal_messages(messages)
 
+        if self.vl_encoder._uses_new_preprocess:
+            input_prompt = await asyncio.to_thread(
+                self.vl_encoder.model.get_input_prompt, messages=messages, chat_template=chat_template,
+                tools=tools, chat_template_kwargs=chat_template_kwargs)
+
         if self.backend == 'turbomind':
             if self.vl_encoder._uses_new_preprocess:
-                input_prompt = self.vl_encoder.model.get_input_prompt(messages=messages,
-                                                                      chat_template=chat_template,
-                                                                      tools=tools,
-                                                                      chat_template_kwargs=chat_template_kwargs)
                 results = await self.vl_encoder.preprocess(messages,
                                                            input_prompt=input_prompt,
                                                            mm_processor_kwargs=mm_processor_kwargs)
@@ -513,10 +542,6 @@ class MultimodalProcessor:
         elif self.backend == 'pytorch':
             expanded_kwargs = {'image_tokens_expanded': True} if image_tokens_expanded else {}
             if self.vl_encoder._uses_new_preprocess:
-                input_prompt = self.vl_encoder.model.get_input_prompt(messages=messages,
-                                                                      chat_template=chat_template,
-                                                                      tools=tools,
-                                                                      chat_template_kwargs=chat_template_kwargs)
                 results = await self.vl_encoder.preprocess(messages,
                                                            input_prompt=input_prompt,
                                                            mm_processor_kwargs=mm_processor_kwargs,

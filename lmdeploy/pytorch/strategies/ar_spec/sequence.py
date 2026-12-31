@@ -146,7 +146,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False
             self.prefix_cache.match_start_step = -1
-            self.prefix_cache.reset_decode_turn()
+            self.prefix_cache.reset_decode_turn(self)
             self._update_token_ids_inputs(token_ids)
             self._discard_stale_compact_state()
         elif mode == UpdateTokenMode.PREFILL:

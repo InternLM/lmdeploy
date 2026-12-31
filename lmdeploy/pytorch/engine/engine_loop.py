@@ -15,7 +15,7 @@ from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOU
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
 from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
-from lmdeploy.pytorch.trace import complete_prefill, discard_prefill
+from lmdeploy.pytorch.trace import complete_prefill, discard_prefill, is_pd_import
 from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -415,14 +415,25 @@ class EngineLoop:
             # Packed scoring rows do not enter generated-row splitting below.
             logprobs = None
 
+        alignment = getattr(getattr(self.scheduler, 'cache_config', None), 'swa_alignment', 0)
+        swa_prefill = (isinstance(alignment, int) and alignment > 0 and model_inputs is not None
+                       and not model_inputs.is_decoding)
         if model_inputs is not None and (model_inputs.is_chunk and not model_inputs.is_last_chunk):
             # chunk long context does not need to update seqs and outputs
             seq = running[0]
-            if seq.status == MessageStatus.RUNNING:
-                seq.append_routed_experts(all_routed_experts)
-                seq.append_logits(logits)
-                seq.append_ce_loss(ce_loss, finish=False)
-                self.scheduler.cache_routed_experts([seq])
+            if seq.status != MessageStatus.RUNNING:
+                return dict()
+            if swa_prefill:
+                # Chunker advanced the host cursor before prefetch, but the
+                # matching GPU output has only now been consumed.
+                pc = seq.prefix_cache
+                if pc.swa_prefill_inflight and seq.num_history_ids >= (
+                        int(model_inputs.history_lengths[0]) + int(model_inputs.seq_length[0])):
+                    pc.swa_prefill_inflight -= 1
+            seq.append_routed_experts(all_routed_experts)
+            seq.append_logits(logits)
+            seq.append_ce_loss(ce_loss, finish=False)
+            self.scheduler.cache_routed_experts([seq])
             return dict()
 
         new_token_timestamp = batched_outputs.new_token_timestamp
@@ -431,19 +442,41 @@ class EngineLoop:
 
         seq_length = [seq.num_token_ids for seq in running]
         is_run = [seq.status == MessageStatus.RUNNING for seq in running]
+        hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
+        hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
+        capture = isinstance(hot_cap, int) and hot_cap > 0 and (model_inputs is None or model_inputs.is_decoding)
+        if capture or swa_prefill:
+            previous = [seq.num_history_ids for seq in running]
         self.seq_strategy.update_running(running=running,
                                          batched_outputs=batched_outputs,
                                          model_inputs=model_inputs,
                                          delta=delta)
+        if swa_prefill:
+            for seq, start, active in zip(running, previous, is_run):
+                pc = seq.prefix_cache
+                if active and pc.swa_prefill_inflight and seq.num_history_ids > start:
+                    pc.swa_prefill_inflight -= 1
         self.scheduler.cache_routed_experts(running)
+        if capture:
+            alignment = self.scheduler.cache_config.swa_alignment
+            for seq, prev, active in zip(running, previous, is_run):
+                if not active:
+                    continue
+                end = seq.num_history_ids
+                if prev // alignment < end // alignment:
+                    seq.prefix_cache.swa_replica_step = end // alignment * alignment
+                    hot.finish(seq)
 
-        # generate output
+        # Generate output and freeze newly accepted owner blocks before a
+        # response can release its session, including when local APC is off.
         outputs: dict[int, InferOutput] = dict()
         for idx, msg in enumerate(running):
             if not is_run[idx]:
                 continue
             token_ids = msg.generated_ids
             finish = msg.status == MessageStatus.STOPPED or msg.status == MessageStatus.TO_BE_MIGRATED
+            if finish and getattr(getattr(self.scheduler, 'cache_config', None), 'bounded_swa', False) is True:
+                self.scheduler.finish_swa(msg)
             input_logprobs = msg.resp._input_logprobs
             if input_logprobs is None:
                 if not finish and len(token_ids) == 0:
@@ -462,7 +495,7 @@ class EngineLoop:
             # logprobs
             num_logprobs = msg.sampling_param.num_logprobs
             cur_logprobs = None
-            if logprobs is not None and num_logprobs > 0:
+            if logprobs is not None and num_logprobs >= 0:
                 cur_logprobs = list([_dat[:num_logprobs + 1] for _dat in vals_indices]
                                     for vals_indices in all_logprobs[idx])
             if input_logprobs is not None:
@@ -479,7 +512,8 @@ class EngineLoop:
                 spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
                 if verified_lengths is not None:
                     spec_info['num_verified_tokens'] = int(verified_lengths[idx])
-            if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
+            # Preserve the first native timestamp even if API reads coalesce outputs.
+            if (TRACE_ENABLED or self.config.enable_metrics) and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
             if msg.remote_prefill_cached_tokens is not None:
@@ -489,10 +523,10 @@ class EngineLoop:
             # The service may complete a content stop before native FINISH.
             # Retain the summary on the response until its first API read, so
             # coalesced SUCCESS outputs cannot discard it.
-            prefill_trace = msg.prefill_trace if TRACE_ENABLED else None
+            prefill_trace = msg.prefill_trace if TRACE_ENABLED or self.config.enable_metrics else None
             if prefill_trace is not None:
                 if model_inputs is not None and not model_inputs.is_decoding:
-                    prefill_trace.accept()
+                    prefill_trace.accept(pd_import=is_pd_import(msg))
                 if prefill_trace.summary is not None and not prefill_trace.published:
                     msg.resp.prefill_summary = prefill_trace.summary
                     prefill_trace.published = True
@@ -501,6 +535,8 @@ class EngineLoop:
                                          spec_info=spec_info,
                                          cached_tokens=cached_tokens,
                                          first_token_timestamp=msg.resp.first_token_timestamp)
+            if msg.remote_prefill_cached_tokens is not None:
+                msg.resp.req_metrics = req_metrics
             out = InferOutput(session_id=session_id,
                               resp=msg.resp,
                               finish=finish,
@@ -530,11 +566,10 @@ class EngineLoop:
         for seq in self.scheduler.take_multimodal_requests():
             logger.info('PD multimodal recompute requested: session=%s seq=%s generated=%s',
                         seq.session_id, seq.seq_id, seq.num_new_tokens)
-            # Queue after earlier decode outputs so coalescing preserves their tokens and logprobs.
+            # A coalesced media request carries prior tokens. Keep their original timing.
             output = InferOutput(session_id=seq.session_id, resp=seq.resp,
                                  token_ids=seq.generated_ids.copy(), input_multimodals_request=seq.seq_id,
-                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
-                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+                                 req_metrics=seq.resp.req_metrics)
             self.resp_queue.put_nowait({seq.session_id: output})
         self.has_runable_event.set()
 
@@ -659,6 +694,7 @@ class EngineLoop:
         model_inputs = forward_inputs['inputs']
         delta = forward_inputs['delta']
         trace_batch = forward_inputs.get('prefill_trace')
+        receipt = forward_inputs.get('hot_swa_receipt')
         cache_inputs = forward_inputs['cache_inputs']
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
         has_compact_checkpoints = (
@@ -687,7 +723,23 @@ class EngineLoop:
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
         try:
-            forward_inputs, next_running = await self._prefetch_next_inputs()
+            # A speculative next forward could cross another boundary after a
+            # stop and destroy the only uncommitted replica. Defer that prefetch
+            # until this output establishes which rows are still runnable.
+            hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
+            hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
+            hot_active = isinstance(hot_cap, int) and hot_cap > 0
+            protect = False
+            if hot_active and model_inputs is None and delta is not None:
+                align = self.scheduler.cache_config.swa_alignment
+                protect = any(seq.prefix_cache.swa_replica_step > seq.prefix_cache.swa_committed_step
+                              and seq.num_history_ids % align + 2 * delta.max_q_seqlen >= align
+                              for seq in running)
+            forward_inputs, next_running = (None, None) if protect else await self._prefetch_next_inputs()
+            if receipt is not None:
+                await asyncio.shield(receipt)
+                hot.dispatched(cache_inputs.hot_swa_flush_plan + cache_inputs.hot_swa_commit_plan,
+                               cache_inputs.hot_swa_restore_plan)
             out = await self.executor.get_output_async()
         except BaseException as exc:
             discard_prefill(trace_batch, 'output', type(exc).__name__)
@@ -740,6 +792,10 @@ class EngineLoop:
                 self.state_checkpoints.complete_forward(ssm_state_access_id)
         elif has_model_work:
             self.state_checkpoints.unpin_saves(running)
+        if hot_active and model_inputs is None and delta is not None:
+            for seq in running:
+                pc = seq.prefix_cache
+                pc.swa_inflight_tokens = max(0, pc.swa_inflight_tokens - delta.max_q_seqlen)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
         if (next_running and forward_inputs is not None and forward_inputs['delta'] is not None
                 and self.compact_state_manager is not None
@@ -777,6 +833,8 @@ class EngineLoop:
         # this forward produced no new checkpoint.
         for seq in final_saves.values():
             self.scheduler.decode_checkpoints.save_last(seq)
+        if protect:
+            forward_inputs, next_running = await self._prefetch_next_inputs()
         if step_outputs is not None:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time
@@ -880,7 +938,9 @@ class EngineLoop:
             token_ids = [msg.migration_request.remote_token_id]
             # MUST be a wall-clock time
             new_token_timestamp = time.time()
-            req_metrics = RequestMetrics(new_token_timestamp, msg.engine_events)
+            msg.resp.first_token_timestamp = new_token_timestamp
+            req_metrics = RequestMetrics(new_token_timestamp, msg.engine_events,
+                                         first_token_timestamp=new_token_timestamp)
             out = InferOutput(
                 session_id=session_id,
                 resp=msg.resp,
@@ -1076,10 +1136,14 @@ class EngineLoop:
             seq.state.deactivate()
             finished = (seq.sampling_param.max_new_tokens <= 1
                         or handoff.first_token_id in seq.sampling_param.stop_words)
+            # This token is generated by P. Anchor both ends of D's TPOT on D's local clock.
+            first = time.time()
+            seq.resp.first_token_timestamp = first
+            seq.resp.req_metrics = RequestMetrics(first, seq.engine_events, first_token_timestamp=first,
+                                                  cached_tokens=seq.remote_prefill_cached_tokens)
             output = InferOutput(session_id=seq.session_id, resp=seq.resp, finish=finished,
                                  token_ids=seq.generated_ids.copy(), logprobs=handoff.first_token_logprobs,
-                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
-                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+                                 req_metrics=seq.resp.req_metrics)
             self.resp_queue.put_nowait({seq.session_id: output})
             if finished:
                 seq.pd_decode_pending = False

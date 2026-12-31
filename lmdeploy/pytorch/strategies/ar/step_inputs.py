@@ -135,6 +135,10 @@ class ARStepInputs(StepInputs):
             inputs = get_model_inputs_next_decoding(
                 inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
 
+        stopped = getattr(extra_inputs, 'swa_stopped', None)
+        if stopped is not None:
+            inputs.state_offsets = inputs.state_offsets.masked_fill(stopped.reshape_as(inputs.state_offsets), -1)
+
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()
         sampling_delta = step_sampling_delta(sampling_delta, next_token_ids)

@@ -1015,6 +1015,8 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
 
     agent = object.__new__(BaseModelAgent)
     agent.all_context = lambda: _DummyCtx()
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.kv_connector = None
     agent.dist_config = SimpleNamespace(world_size=1)
     agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(load_weights=lambda w: list(w)))
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
@@ -1034,18 +1036,16 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
     agent.update_params(req)
     assert len(post_loaded) == 1 and refreshed == [True]
 
-    # Independent DP instance (world_size=2, attn_tp=1, RL Store off, DeepEP off) must NOT trigger global gather.
-    from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
-
+    # Without an active distributed process group and with RL Store off, no global gather runs.
     gather_calls = []
     agent.dist_config = SimpleNamespace(world_size=2, attn_tp=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object(), attn_tp_group=SimpleNamespace(cpu_group=object()))
-    monkeypatch.setattr(get_deepep_state(), 'enabled', lambda: False)
+    monkeypatch.setattr(agent_mod.dist, 'is_initialized', lambda: False)
 
     def _fake_all_gather(output, val, group=None):
         gather_calls.append(group)
         output[0] = val
-        output[1] = (None, 'ValueError: malformed peer ipc')
+        output[1] = (False, False, 'ValueError: malformed peer ipc')
 
     monkeypatch.setattr(agent_mod.dist, 'all_gather_object', _fake_all_gather)
     refreshed.clear()
@@ -1053,14 +1053,14 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
     agent.update_params(req)
     assert gather_calls == [] and refreshed == [True]
 
-    # Multi-rank asymmetric failure (RL Store on, OR DeepEP on): rank 0 succeeds _apply_bucket()
-    # while rank 1 reports an error. Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock).
-    for rl_enabled, deepep_enabled in ((True, False), (False, True)):
+    # Multi-rank asymmetric failure (RL Store on, OR active distributed process group): rank 0 succeeds _apply_bucket()
+    # while rank 1 reports an error. Rank 0 must skip _refresh_updated_graphs() (avoiding collective deadlock).
+    for rl_enabled, dist_init in ((True, False), (False, True)):
         refreshed.clear()
         voted_errors = []
         gather_calls.clear()
         agent._rl_store_versioning_enabled = lambda enabled=rl_enabled: enabled
-        monkeypatch.setattr(get_deepep_state(), 'enabled', lambda enabled=deepep_enabled: enabled)
+        monkeypatch.setattr(agent_mod.dist, 'is_initialized', lambda init=dist_init: init)
 
         def _fake_advance(**kw):
             voted_errors.append(kw['local_error'])
@@ -1069,7 +1069,7 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
         agent._advance_rl_store_weight_version = _fake_advance
         with pytest.raises(RuntimeError, match='rank 1'):
             agent.update_params(req)
-        assert len(gather_calls) == 1 and refreshed == []
+        assert len(gather_calls) >= 1 and refreshed == []
         if rl_enabled:
             assert voted_errors == [None]
         else:

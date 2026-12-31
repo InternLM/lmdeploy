@@ -8,7 +8,13 @@ from typing import Any, Literal
 
 import torch
 
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.messages import (
+    _TRACKED_CACHE_DEFAULTS,
+    KVTransferConfig,
+    PytorchEngineConfig,
+    QuantPolicy,
+    _UnsetInt,
+)
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
@@ -101,7 +107,7 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             `PyTorchEngineConfig.dtype` for detailed info
         device_type (str): The device type. Refer to `PyTorchEngineConfig.device_type` for detailed info
     """
-    quantization_config = getattr(config.hf_config, 'quantization_config', dict())
+    quantization_config = getattr(config.hf_config, 'quantization_config', None) or dict()
     quant_method = quantization_config.get('quant_method', None)
     if quant_method == 'awq':
         logger.debug('set torch_dtype to float16 for awq.')
@@ -188,12 +194,12 @@ class CacheConfig:
     num_state_caches: int = None
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int = _UnsetInt(0)
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
-    prefill_save_alignment: int = 1024
-    prefill_save_last_only: bool = False
+    prefill_save_alignment: int = _UnsetInt(1024)
+    prefill_save_last_only: bool | None = None
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
@@ -202,10 +208,13 @@ class CacheConfig:
     # Model hook for checkpoint exports that observe the ordinary prefill plan.
     prefill_checkpoint_planner: Callable | None = None
     prefix_cache_token_lookahead: int = 0
+    # Model-supported non-compact internal prefill checkpoint stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
     states_shapes: list[tuple] = field(default_factory=list)
+    store_state_specs: tuple['StateCacheSpec', ...] | None = None
 
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0
@@ -215,6 +224,19 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
+    swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
+    encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
+    hot_swa_pool_slots: int | None = None
+    hot_swa_ttl_sec: float | None = None
+    swa_alignment: int = 0
+    swa_window_size: int = 0
+    swa_require_exact: bool = False
+    swa_allow_approx_in_exact: bool = False
+    hot_swa_layers: int = 0
     max_session_len: int | None = None
     # Extra positions visible to decode kernels before stopping is checked.
     decode_lookahead: int = 0
@@ -228,6 +250,40 @@ class CacheConfig:
             capacity = (1 << 63) - 1
         limit = capacity - block_size
         return limit if session_len is None else min(limit, session_len)
+
+    @property
+    def bounded_swa(self) -> bool:
+        return self.swa_alignment > 0 and self.swa_recovery_policy in (
+            'hot_swa_plus_bounded_replay', 'always_bounded_replay')
+
+    @property
+    def hot_swa_enabled(self) -> bool:
+        return (self.bounded_swa and self.enable_prefix_caching
+                and self.swa_recovery_policy == 'hot_swa_plus_bounded_replay' and bool(self.hot_swa_pool_slots))
+
+    def bind_store_state_specs(self, specs):
+        """Resolve the intersection of resumable and transferable named
+        state."""
+        self.store_state_specs = tuple(spec for spec in specs if spec.prefix_checkpoint and spec.store_cacheable)
+
+    @property
+    def has_store_checkpoints(self) -> bool:
+        if self.store_state_specs is not None:
+            return bool(self.store_state_specs)
+        return bool(self.states_shapes) and not self.bounded_swa
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _TRACKED_CACHE_DEFAULTS:
+            unset = self.__dict__.get('_unset_cache_fields')
+            if unset is None:
+                unset = set()
+                object.__setattr__(self, '_unset_cache_fields', unset)
+            if isinstance(value, _UnsetInt) or value is None:
+                unset.add(name)
+                value = _TRACKED_CACHE_DEFAULTS[name]
+            else:
+                unset.discard(name)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self):
         """Post init."""
@@ -264,7 +320,7 @@ class CacheConfig:
     def num_store_state_caches(self) -> int:
         """Reserved tail slots, excluded from runtime and local APC
         allocation."""
-        if self.states_shapes and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
+        if self.has_store_checkpoints and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
             return self.mooncake_state_save_slots
         return 0
 
@@ -293,7 +349,7 @@ class CacheConfig:
     def validate_decode_store_layout(self) -> None:
         """Check the requested policy after the model's state layout is
         resolved."""
-        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None and not self.bounded_swa:
             raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
                              'Remove this option for the legacy layout.')
 
@@ -308,8 +364,16 @@ class CacheConfig:
     @property
     def enable_decode_checkpoints(self) -> bool:
         """Whether an SSM cache owner can save accepted decode states."""
-        return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
+        return bool(self.has_store_checkpoints and (self.enable_prefix_caching or self.num_store_state_caches)
                     and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval))
+
+    @property
+    def lookup_alignment(self) -> int:
+        """Reusable Store boundaries can be coarser than individual KV
+        pages."""
+        if self.has_store_checkpoints:
+            return self.state_lookup_alignment
+        return self.swa_alignment if self.swa_alignment > 0 else self.block_size
 
     @property
     def state_lookup_alignment(self) -> int:
@@ -346,6 +410,7 @@ class DistConfig:
 
     # communication
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    enable_deterministic: bool = False
 
     def __post_init__(self):
         """Post init."""
@@ -425,6 +490,7 @@ class DistConfig:
             enable_microbatch=engine_config.enable_microbatch,
             enable_eplb=engine_config.enable_eplb,
             communication_backend=engine_config.communication_backend,
+            enable_deterministic=getattr(engine_config, 'enable_deterministic', False),
             tp=engine_config.tp,
             dcp=engine_config.dcp,
             attn_tp=engine_config.attn_tp_size,
@@ -725,6 +791,11 @@ class ModelConfig:
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
 
+    # Raw token lookback requested for prefill history seeding.
+    engram_prefix_lookback: int = 0
+    engram_prefix_pad_id: int = 0
+    swa_alignment: int = 0
+
     @property
     def use_mla_fp8_cache(self):
         """Whether MLA uses the DeepSeek-V3.2 FP8 cache layout."""
@@ -812,10 +883,10 @@ class ModelConfig:
             device_type=device_type,
             language_model_only=language_model_only,
         )
-        fp32_lm_head = False
+        fp32_lm_head = bool(getattr(model_config, 'fp32_lm_head', False))
         if hf_overrides is not None:
             logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            fp32_lm_head = bool(hf_overrides.get('fp32_lm_head', fp32_lm_head))
             override_hf_config(model_config.hf_config, hf_overrides)
 
         if online_dspark:
@@ -865,6 +936,7 @@ class ModelConfig:
             model_path,
             tp=tp,
             dcp=dist_config.dcp,
+            dist_config=dist_config,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -1126,9 +1198,9 @@ class SpecDecodeConfig:
             if 'DFlash2DraftModel' in model_config.hf_config.architectures:
                 draft = model_config.hf_config
                 target = target_model_config.llm_config
-                for field in ('hidden_size', 'vocab_size'):
-                    if getattr(draft, field) != getattr(target, field):
-                        raise ValueError(f'DFlash2 target/draft {field} mismatch.')
+                for attr in ('hidden_size', 'vocab_size'):
+                    if getattr(draft, attr) != getattr(target, attr):
+                        raise ValueError(f'DFlash2 target/draft {attr} mismatch.')
                 if getattr(draft, 'quantization_config', None):
                     raise ValueError('DFlash2 quantized drafts are not supported.')
                 from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config
@@ -1226,6 +1298,7 @@ class QuantizationConfig:
     ignored_layers: list[str] = field(default_factory=list)
     fp8_quant_scope: str | None = None
     hf_quant_config: dict[str, Any] = field(default_factory=dict)
+    expert_dtype: str | None = None
 
     def __post_init__(self):
         """Validate quantization scope."""
@@ -1269,6 +1342,7 @@ class QuantizationConfig:
         weight_block_size = quant_config.get('weight_block_size', None)
         activation_scheme = quant_config.get('activation_scheme', None)
         fp8_quant_scope = quant_config.get('fp8_quant_scope', None)
+        expert_dtype = quant_config.get('expert_dtype', None)
 
         bits = None
         group_size = None
@@ -1319,6 +1393,7 @@ class QuantizationConfig:
             ignored_layers=ignored_layers,
             fp8_quant_scope=fp8_quant_scope,
             hf_quant_config=quant_config,
+            expert_dtype=expert_dtype,
         )
 
     def get_quant_method(self, prefix: str = '', module_kind: str = 'linear', *, num_experts: int | None = None):

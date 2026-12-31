@@ -40,6 +40,11 @@ class OpsBackend(ABC):
         raise NotImplementedError
 
     @staticmethod
+    def get_v41_attention_metadata_cls():
+        from .attention import V41AttentionMetadata
+        return V41AttentionMetadata
+
+    @staticmethod
     def get_v4_attention_metadata_cls():
         """Get V4 attention metadata class.
 
