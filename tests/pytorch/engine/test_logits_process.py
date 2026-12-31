@@ -250,3 +250,19 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def test_filter_logits_top_k_larger_than_vocab():
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+
+    logits = torch.tensor([[1.0, 3.0, 2.0], [0.0, 5.0, 4.0]])
+
+    # Every row asks for more tokens than the vocabulary has: nothing is filtered.
+    processor = FusedLogitsProcessor(SamplingInputs(max_top_k=8, batch_size=2))
+    torch.testing.assert_close(processor.filter_logits(logits.clone()), logits)
+
+    # Mixed rows: top_k=1 keeps only the best token, top_k=8 keeps all of them.
+    processor = FusedLogitsProcessor(SamplingInputs(top_k=torch.tensor([1, 8]), max_top_k=8, batch_size=2))
+    inf = float('inf')
+    torch.testing.assert_close(processor.filter_logits(logits.clone()),
+                               torch.tensor([[-inf, 3.0, -inf], [0.0, 5.0, 4.0]]))
