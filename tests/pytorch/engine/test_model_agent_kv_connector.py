@@ -579,16 +579,15 @@ def test_decode_snapshot_mask_is_shared_across_tp_ranks(monkeypatch, tp, compact
     copies = []
     group = object()
 
-    def broadcast(mask, src, group):
+    def all_reduce(mask, op, group):
         nonlocal shared_mask
-        assert src == 0
+        assert op == torch.distributed.ReduceOp.MIN
         if shared_mask is None:
             shared_mask = mask.clone()
         else:
-            mask.copy_(shared_mask)
+            mask.logical_and_(shared_mask)
 
-    monkeypatch.setattr(agent_module.dist, 'broadcast', broadcast)
-    monkeypatch.setattr(agent_module.dist, 'get_global_rank', lambda group, rank: rank)
+    monkeypatch.setattr(agent_module.dist, 'all_reduce', all_reduce)
     monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(
         current_context=lambda: SimpleNamespace(dist_config=SimpleNamespace(attn_tp=tp),
                                                  attn_tp_group=SimpleNamespace(gpu_group=group))))
@@ -610,8 +609,10 @@ def test_decode_snapshot_mask_is_shared_across_tp_ranks(monkeypatch, tp, compact
         agent.state_cache_engine = SimpleNamespace(copy_decode_slots=lambda plan, mask: copies.append(mask.clone()))
         agent._save_decode_checkpoints(cache_inputs, inputs, output if rank == 0 else None)
         assert plan[2].tolist() == ([8, 4] if compact else [1, 2])
-    assert [mask.tolist() for mask in copies] == [[False, True]] * tp
-    assert output.to_cpu().to_numpy().to_tensor().decode_checkpoint_mask.tolist() == [False, True]
+    # Only the compact bank has a retained state at +2 when q=4.
+    expected = [False, compact]
+    assert [mask.tolist() for mask in copies] == [expected] * tp
+    assert output.to_cpu().to_numpy().to_tensor().decode_checkpoint_mask.tolist() == expected
 
 
 def test_model_agent_connector_save_hook_runs_between_forward_and_progress_poll():

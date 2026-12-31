@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import functools
+import os
 from abc import abstractmethod
 
 import torch
@@ -11,7 +12,7 @@ from lmdeploy.pytorch.envs import blocked_fp8_gemm_backend
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8, deep_gemm_fp8, quant_fp8, quant_fp8_tma
 from lmdeploy.utils import get_logger
 
-from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl
+from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl, V41GroupedWoAImpl
 from .warmup_manager import WarmupMeta, get_warmup_manager
 
 logger = get_logger('lmdeploy')
@@ -88,6 +89,171 @@ class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                                              trans_scale=True,
                                              scale_fmt=self.scale_fmt)
         return blocked_gemm_fp8(input_quant, input_scale, weight.t(), scale.t(), out_dtype=x.dtype)
+
+
+class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
+    """Block-32 FP8 linear that caches a BF16 dequantized weight in
+    update_weights().
+
+    Canonical FP8 weights and float32 scales remain owned by the module so online weight updates refresh cleanly without
+    precision loss. The derived BF16 weight is non-persistent and released when the module moves off CUDA (e.g. during
+    sleep).
+
+    LMDEPLOY_V41_B32_FP8_MIN_TOKENS is experimental and off by default (0). Above the configured threshold eager
+    execution can round activations to FP8. Graph capture keeps the BF16 path, so numerics and top-k may differ. Leave
+    it disabled when comparing eager and captured inference.
+    """
+
+    def __init__(self,
+                 in_features: int,
+                 out_features: int,
+                 block_size: int,
+                 out_dtype: torch.dtype = torch.bfloat16,
+                 fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+                 enable_deterministic: bool = False):
+        super().__init__(in_features, out_features, block_size, out_dtype, fp8_dtype)
+        self.enable_deterministic = bool(enable_deterministic)
+        self._bf16_weight: torch.Tensor | None = None
+        self._packed_w: torch.Tensor | None = None
+        self._packed_s: torch.Tensor | None = None
+        self._gemv_counters: torch.Tensor | None = None
+        self._needs_refresh: bool = False
+        self._gemv_mod = None
+        self._cute_gemv_mod = None
+        # A/B only. Group-32 activation quantization changes rounding, and
+        # scaling every K=32 MMA may lose to the cached BF16 cuBLAS path.
+        self._fp8_min_tokens = int(os.environ.get('LMDEPLOY_V41_B32_FP8_MIN_TOKENS', '0'))
+
+    def _get_gemv_module(self):
+        if self._gemv_mod is None:
+            from lmdeploy.pytorch.kernels.cuda import blocked_gemv_fp8
+            self._gemv_mod = blocked_gemv_fp8
+        return self._gemv_mod
+
+    def _get_cute_gemv_module(self):
+        if self._cute_gemv_mod is None:
+            from lmdeploy.pytorch.kernels.cuda import v41_mxfp8_gemv
+            self._cute_gemv_mod = v41_mxfp8_gemv
+        return self._cute_gemv_mod
+
+    def _dequantize(self, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        out_features, in_features = weight.shape
+        scale_rows, scale_cols = scale.shape
+        bs = self.block_size
+        aligned_out = scale_rows * bs
+        aligned_in = scale_cols * bs
+        if out_features == aligned_out and in_features == aligned_in:
+            w = weight.reshape(scale_rows, bs, scale_cols, bs)
+        else:
+            w = weight.new_zeros((aligned_out, aligned_in))
+            w[:out_features, :in_features].copy_(weight)
+            w = w.reshape(scale_rows, bs, scale_cols, bs)
+        dequant = (w.float() * scale.float()[:, None, :, None]).reshape(aligned_out, aligned_in)
+        if out_features != aligned_out or in_features != aligned_in:
+            dequant = dequant[:out_features, :in_features].contiguous()
+        target_dtype = self.out_dtype if self.out_dtype is not None else torch.bfloat16
+        return dequant.to(target_dtype)
+
+    def _clear_packed_gemv(self):
+        self._packed_w = None
+        self._packed_s = None
+        self._gemv_counters = None
+
+    def update_weights(self, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None):
+        if weight.device.type == 'meta':
+            self._bf16_weight = None
+            self._clear_packed_gemv()
+            self._needs_refresh = False
+        else:
+            # Allocate/update cached buffers outside InferenceMode so later online
+            # RL weight updates outside torch.inference_mode() can refresh in-place.
+            with torch.inference_mode(False), torch.no_grad():
+                dequant = self._dequantize(weight, scale)
+                if (self._bf16_weight is not None and not self._bf16_weight.is_inference()
+                        and self._bf16_weight.shape == dequant.shape and self._bf16_weight.dtype == dequant.dtype
+                        and self._bf16_weight.device == dequant.device):
+                    self._bf16_weight.copy_(dequant)
+                else:
+                    self._bf16_weight = dequant
+                self._needs_refresh = False
+                if (not self.enable_deterministic and weight.is_cuda and self.block_size == 32
+                        and self.out_dtype in (None, torch.bfloat16) and weight.dtype == torch.float8_e4m3fn):
+                    cute_mod = self._get_cute_gemv_module()
+                    packed = None
+                    if cute_mod.is_cute_mxfp8_gemv_enabled() and cute_mod.is_cute_mxfp8_gemv_available(weight.device):
+                        packed = cute_mod.pack_mxfp8_weight(weight.data, scale.data)
+                    if packed is not None:
+                        new_w, new_s = packed
+                        if (self._packed_w is not None and self._packed_s is not None
+                                and not self._packed_w.is_inference() and not self._packed_s.is_inference()
+                                and self._packed_w.shape == new_w.shape and self._packed_w.device == new_w.device
+                                and self._packed_s.shape == new_s.shape and self._packed_s.device == new_s.device):
+                            # Pointer-stable in-place refresh for captured CUDA graphs.
+                            self._packed_w.copy_(new_w)
+                            self._packed_s.copy_(new_s)
+                            if self._gemv_counters is not None and not self._gemv_counters.is_inference():
+                                self._gemv_counters.zero_()
+                            else:
+                                self._gemv_counters = cute_mod.alloc_gemv_counters(self._packed_w)
+                        else:
+                            self._packed_w = new_w
+                            self._packed_s = new_s
+                            self._gemv_counters = cute_mod.alloc_gemv_counters(new_w)
+                        n, k = weight.shape
+                        cute_mod.warmup_cute_mxfp8_gemv(
+                            n, k, weight.device, default_max_m=cute_mod.get_dense_mxfp8_gemv_max_m(n, k),
+                        )
+                        if scale.dtype == torch.float32:
+                            self._get_gemv_module().warmup_fp8_b32_gemv(weight.device)
+                    else:
+                        self._clear_packed_gemv()
+                        if scale.dtype == torch.float32:
+                            self._get_gemv_module().warmup_fp8_b32_gemv(weight.device)
+                else:
+                    self._clear_packed_gemv()
+        return weight, scale, bias
+
+    def release_weights(self):
+        """Drop cached BF16 and packed GEMV weights (e.g. on sleep offload)."""
+        if self._bf16_weight is not None or self._packed_w is not None:
+            self._needs_refresh = True
+        self._bf16_weight = None
+        self._clear_packed_gemv()
+
+    def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
+        if not self.enable_deterministic and self.block_size == 32 and self.out_dtype in (None, torch.bfloat16):
+            rows = x.size(0)
+            if (0 < self._fp8_min_tokens <= rows and x.is_cuda and x.dtype == torch.bfloat16
+                    and weight.dtype == torch.float8_e4m3fn and weight.size(1) % 32 == weight.size(0) % 32 == 0
+                    and scale.dtype == torch.float32 and scale.shape == (weight.size(0) // 32, weight.size(1) // 32)
+                    and not torch.cuda.is_current_stream_capturing()):
+                xq, xs = quant_fp8(x, 32, dtype=weight.dtype, trans_scale=True, scale_fmt='ue8m0')
+                return blocked_gemm_fp8(xq, xs, weight.t(), scale.t(), out_dtype=x.dtype)
+            gemv_mod = self._get_gemv_module()
+            # On H200, CUDA fp8_b32_gemv wins at M=1 (15-23% faster than CuTe).
+            # The CuTe-to-cuBLAS crossover depends on the local weight size.
+            if rows == 1:
+                gemv_out = gemv_mod.try_fp8_b32_gemv(x, weight, scale)
+                if gemv_out is not None:
+                    return gemv_out
+            if self._packed_w is not None and self._packed_s is not None:
+                cute_mod = self._get_cute_gemv_module()
+                gemv_out = cute_mod.try_cute_mxfp8_gemv(
+                    x, self._packed_w, self._packed_s, counters=self._gemv_counters,
+                    max_m=cute_mod.get_dense_mxfp8_gemv_max_m(*weight.shape),
+                )
+                if gemv_out is not None:
+                    return gemv_out
+            if 1 < rows <= gemv_mod.DEFAULT_MAX_M:
+                gemv_out = gemv_mod.try_fp8_b32_gemv(x, weight, scale)
+                if gemv_out is not None:
+                    return gemv_out
+        bf16_weight = self._bf16_weight
+        if bf16_weight is None or bf16_weight.device != weight.device or bf16_weight.shape != weight.shape:
+            bf16_weight = self._dequantize(weight, scale)
+        if bf16_weight.dtype != x.dtype:
+            bf16_weight = bf16_weight.to(x.dtype)
+        return torch.nn.functional.linear(x, bf16_weight)
 
 
 class GluonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
@@ -367,6 +533,16 @@ def _has_gluon() -> bool:
     return True
 
 
+@functools.lru_cache
+def _is_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+
+
+def _supports_block32_bf16_dequant(block_size: int, dtype: torch.dtype | None, fp8_dtype: torch.dtype) -> bool:
+    return (_is_sm90() and block_size == 32 and dtype in (None, torch.bfloat16)
+            and fp8_dtype == torch.float8_e4m3fn)
+
+
 def _supports_deep_gemm(block_size: int, dtype: torch.dtype, fp8_dtype: torch.dtype) -> bool:
     return (_has_deep_gemm() and block_size == 128 and dtype == torch.bfloat16
             and fp8_dtype == torch.float8_e4m3fn)
@@ -397,6 +573,8 @@ def _build_linear_blocked_f8(
                     impl_cls = HopperSmallMLinearBlockedF8Impl
         elif _supports_gluon(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype):
             impl_cls = GluonLinearBlockedF8Impl
+        elif _supports_block32_bf16_dequant(spec.block_size, spec.output_dtype, spec.fp8_dtype):
+            impl_cls = Block32BF16DequantLinearBlockedF8Impl
         else:
             impl_cls = TritonLinearBlockedF8Impl
     elif provider == 'deepgemm':
@@ -419,6 +597,57 @@ def _build_linear_blocked_f8(
         impl_cls = TritonLinearBlockedF8Impl
 
     logger.debug(f'Build LinearBlockedF8 with {impl_cls.__name__}.')
-    impl = impl_cls(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype)
+    if impl_cls is Block32BF16DequantLinearBlockedF8Impl:
+        impl = impl_cls(
+            spec.in_features,
+            spec.out_features,
+            spec.block_size,
+            spec.output_dtype,
+            spec.fp8_dtype,
+            enable_deterministic=enable_deterministic,
+        )
+    else:
+        impl = impl_cls(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype)
     impl.set_scale_fmt(spec.scale_fmt)
     return impl
+
+
+class CudaV41GroupedWoAImpl(V41GroupedWoAImpl):
+
+    def __init__(self, num_groups, enable_deterministic=False):
+        self.num_groups = num_groups
+        self.enable_deterministic = enable_deterministic
+        self._kernel = None
+
+    def is_available(self, device=None):
+        if self.enable_deterministic:
+            return False
+        try:
+            from importlib import import_module
+            kernel = import_module('lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv')
+        except ImportError:
+            return False
+        self._kernel = kernel
+        fn = getattr(kernel, 'v41_wo_a_fp8_bmm', None)
+        if fn is None:
+            return False
+        self.supports_counters = getattr(fn, '_supports_counters_kwarg', False)
+        return getattr(fn, '_allow_cpu', False) or (
+            torch.cuda.is_available() if device is None else torch.device(device).type == 'cuda')
+
+    def pack_weights(self, weight, scale):
+        pack = getattr(self._kernel, 'pack_wo_a_mxfp8', None)
+        return pack(weight, scale) if pack else (weight, scale)
+
+    def alloc_counters(self, packed_weight):
+        if self.supports_counters and hasattr(self._kernel, 'alloc_wo_a_counters'):
+            return self._kernel.alloc_wo_a_counters(packed_weight)
+
+    def get_max_tokens(self):
+        fn = getattr(self._kernel, 'get_wo_a_fp8_max_tokens', None)
+        return fn(self.num_groups) if fn else getattr(self._kernel, 'V41_WO_A_FP8_MAX_TOKENS', 24)
+
+    def forward_bmm(self, x, weight, scale, output, *, counters=None):
+        if counters is not None:
+            return self._kernel.v41_wo_a_fp8_bmm(x, weight, scale, output, counters=counters)
+        return self._kernel.v41_wo_a_fp8_bmm(x, weight, scale, output)

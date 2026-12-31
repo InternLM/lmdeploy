@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.profiler import record_function
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
 from lmdeploy.pytorch.config import (
     BackendConfig,
@@ -27,6 +28,10 @@ from .full_graph import CUDASingleGraphRunner, build_decode_model_forward
 if TYPE_CHECKING:
     from ..attention import TritonAttentionMetadata
     from .piecewise import PiecewiseGraphManager
+
+
+# Small native verifications use decode-only mHC and KDA projections on SM90.
+_DFLASH2_MIXED_EAGER_MAX_TOKENS = 96
 
 
 @functools.lru_cache
@@ -81,18 +86,21 @@ def _make_piecewise_graph_manager(model: torch.nn.Module, model_config: ModelCon
     from .piecewise import PiecewiseGraphManager
     from .standard import StandardDecoderPiecewiseGraphRuntime
 
-    exact_capture_tokens = ()
-    if backend_config.moe_backend == 'deepgemm_mega_moe':
-        # Mixed DP steps include decode ranks with exact logical token extents.
-        exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
-                                     _get_capture_batch_size_impl(cache_config.max_batches))
-    runtime = StandardDecoderPiecewiseGraphRuntime(
-        model,
-        min(max_capture_tokens, cache_config.max_prefill_token_num),
-        exact_capture_tokens=exact_capture_tokens,
-    )
-    if not runtime.get_capture_token_sizes():
+    cap = min(max_capture_tokens, cache_config.max_prefill_token_num)
+    if cap <= 0:
         return None
+    if cache_config.dflash2_piecewise:
+        from lmdeploy.pytorch.spec_decode.dflash_utils import get_dflash2_piecewise_token_sizes
+        sizes = get_dflash2_piecewise_token_sizes(cap, dp=dist_config.dp)
+        # A stride equal to the cap adds no implicit intermediate buckets.
+        runtime = StandardDecoderPiecewiseGraphRuntime(model, cap, token_stride=cap, exact_capture_tokens=sizes)
+    else:
+        exact_capture_tokens = ()
+        if backend_config.moe_backend == 'deepgemm_mega_moe':
+            # Mixed DP steps include decode ranks with exact logical token extents.
+            exact_capture_tokens = tuple(cache_config.cudagraph_capture_batch_sizes or
+                                         _get_capture_batch_size_impl(cache_config.max_batches))
+        runtime = StandardDecoderPiecewiseGraphRuntime(model, cap, exact_capture_tokens=exact_capture_tokens)
 
     step_meta_plan = model.ctx_mgr.backend_step_meta_plan
     if not step_meta_plan.enable_piecewise_cuda_graph():
@@ -126,6 +134,11 @@ def _destroy_deepep_buffer() -> None:
 class CUDAGraphRunner(GraphRunner):
     """Dispatch model forwards among full graph, piecewise graph, and eager."""
 
+    @property
+    def supports_deferred_step_meta(self) -> bool:
+        """Delegate deferred step metadata opt-in to the wrapped model."""
+        return bool(getattr(self.model, 'supports_deferred_step_meta', False))
+
     def __init__(self, model: torch.nn.Module, model_config: ModelConfig, cache_config: CacheConfig,
                  backend_config: BackendConfig, device: torch.device):
         super().__init__(model, model_config, cache_config, backend_config, device)
@@ -141,6 +154,13 @@ class CUDAGraphRunner(GraphRunner):
 
         self._piecewise_graph_manager = _make_piecewise_graph_manager(model, model_config, cache_config,
                                                                       backend_config)
+
+        if cache_config.dflash2_piecewise:
+            dist = model_config.dist_config
+            get_logger('lmdeploy').info(
+                'DFlash2 piecewise manager=%s moe_backend=%s mlp_tp_mode=%s moe_tp_mode=%s sizes=%s',
+                self._piecewise_graph_manager is not None, backend_config.moe_backend,
+                dist.mlp_tp_mode, dist.moe_tp_mode, self.get_prefill_warmup_token_sizes())
 
         # strategy factory
         build_ctx = model.ctx_mgr.build_ctx
@@ -182,7 +202,7 @@ class CUDAGraphRunner(GraphRunner):
         meta = self.get_meta()
         enable_microbatch = get_step_ctx_manager().current_context().enable_microbatch
         query_len = input_ids.size(1) // batch_size
-        packed = context.packed_q_lengths is not None
+        packed = getattr(context, 'packed_q_lengths', None) is not None
         if packed:
             state_batches, batch_size = context.packed_graph_shape
         elif meta.padding_batch_size is None:
@@ -191,6 +211,10 @@ class CUDAGraphRunner(GraphRunner):
             batch_size = self._get_capture_tokens(meta.padding_batch_size)
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
         graph_key += self.model.get_cudagraph_extra_key(**kwargs)
+        if self.supports_deferred_step_meta and not packed:
+            # Packed verification can share an average width with a different
+            # rollback width. Include both the bound and any partial row.
+            graph_key += (context.max_q_seqlen, input_ids.size(1) % attn_metadata.q_seqlens.size(0))
         if packed:
             graph_key += ('packed', state_batches)
         return graph_key
@@ -222,6 +246,15 @@ class CUDAGraphRunner(GraphRunner):
         manager = self._piecewise_graph_manager
         if manager is None or step_context.global_is_decoding():
             return None
+        if self.cache_config.dflash2_piecewise:
+            # Packed AV needs live KDA expansion and compaction.
+            if step_context.is_decoding and (model_inputs['input_ids'].size(1) <= _DFLASH2_MIXED_EAGER_MAX_TOKENS
+                                             or getattr(step_context, 'packed_q_lengths', None) is not None):
+                return None
+            if getattr(step_context, 'is_chunk_multimodal', False):
+                return None
+            if step_context.is_dummy and not is_preparing_prefill():
+                return None
         return manager.get_piecewise_graph_descriptor(step_context, model_inputs)
 
     def get_prefill_warmup_token_sizes(self) -> list[int]:
@@ -231,12 +264,20 @@ class CUDAGraphRunner(GraphRunner):
             return []
         return manager.get_capture_token_sizes()
 
+    def get_mixed_native_batch_sizes(self, width: int) -> set[int]:
+        """Full-width DFlash2 batches eligible for exact mixed-round replay."""
+        limit = self.cache_config.max_batches * width
+        return {n // width for n in self.get_prefill_warmup_token_sizes()
+                if _DFLASH2_MIXED_EAGER_MAX_TOKENS < n <= limit and n % width == 0}
+
     def _get_max_tokens(self, graph_key: tuple, input_ids: torch.Tensor, q_seqlens: torch.Tensor):
         max_batches = graph_key[0]
         is_decoding = graph_key[1]
         assert is_decoding
         origin_batch_size = q_seqlens.size(0)
         num_tokens = input_ids.size(1)
+        if self.supports_deferred_step_meta:
+            return num_tokens + (max_batches - origin_batch_size) * graph_key[3]
         return self.cudagraph_strategy.get_max_tokens(max_batches, origin_batch_size, num_tokens)
 
     def _forward_eager(self, **kwargs):
@@ -245,11 +286,20 @@ class CUDAGraphRunner(GraphRunner):
             output = self.model(**kwargs)
             return self.model.make_output_buffers(output)
 
+    def _finalize_deferred_context(self, step_context: StepContext, kwargs: dict[str, Any]) -> None:
+        if not getattr(step_context, '_deferred_meta', False):
+            return
+        from lmdeploy.pytorch.backends import get_backend
+
+        get_backend().finalize_deferred_step_context(step_context)
+        kwargs['attn_metadata'] = step_context.attn_metadata
+
     def _forward_full_graph(self, **kwargs):
         """Capture or replay one existing full decode CUDA graph."""
         graph_key = self.get_graph_key(**kwargs)
         runner = self._full_graph_runners.get(graph_key)
         if runner is None:
+            self._finalize_deferred_context(self.ctx_mgr.current_context(), kwargs)
             return self._capture_full_graph(graph_key, kwargs)
 
         return runner.forward(**kwargs)
@@ -297,6 +347,20 @@ class CUDAGraphRunner(GraphRunner):
                 return get_variants()
         return super().get_decode_warmup_variants()
 
+    def _trace_piecewise(self, context, inputs, outcome):
+        """Log completed forwards on each replica, without reading device
+        values."""
+        from lmdeploy.pytorch.distributed import get_dp_world_rank, get_tp_world_rank
+        if context.is_dummy or get_tp_world_rank('attn')[1] != 0:
+            return
+        phase = 'mixed_decode' if context.is_decoding else 'prefill'
+        if not context.is_decoding and context.dp_meta is not None and context.dp_meta.has_active_decode:
+            phase = 'mixed_prefill'
+        get_logger('lmdeploy').info(
+            'Piecewise step ns=%d dp=%d phase=%s tokens=%d packed=%d outcome=%s',
+            time.time_ns(), get_dp_world_rank()[1], phase, inputs['input_ids'].size(1),
+            not context.is_decoding and context.q_seqlens.numel() > 1, outcome)
+
     def __call__(self, **kwargs):
         """Run one model forward through the selected execution path."""
         kwargs = self._prepare_inputs(**kwargs)
@@ -306,17 +370,38 @@ class CUDAGraphRunner(GraphRunner):
         if self._should_use_full_graph(step_context, kwargs):
             return self._forward_full_graph(**kwargs)
 
+        self._finalize_deferred_context(step_context, kwargs)
         descriptor = self._get_piecewise_graph_descriptor(step_context, kwargs)
+        manager = self._piecewise_graph_manager
+        trace = (envs.piecewise_graph_trace and manager is not None and self.cache_config.dflash2_piecewise
+                 and not step_context.global_is_decoding())
         if descriptor is not None:
-            manager = self._piecewise_graph_manager
             if manager.has_plan(descriptor):
-                return manager.replay(descriptor, kwargs)
+                output = manager.replay(descriptor, kwargs)
+                if trace:
+                    self._trace_piecewise(step_context, kwargs, 'replay')
+                return output
             if is_preparing_prefill():
-                return manager.prepare(descriptor, kwargs)
+                if not self.cache_config.dflash2_piecewise:
+                    return manager.prepare(descriptor, kwargs)
+                started = time.perf_counter()
+                output = manager.prepare(descriptor, kwargs)
+                get_logger('lmdeploy').info(
+                    'Piecewise captured rank=%d tokens=%d plans=%d elapsed_ms=%.3f '
+                    'allocated_bytes=%d reserved_bytes=%d',
+                    torch.distributed.get_rank(), kwargs['input_ids'].size(1), manager.plan_count,
+                    (time.perf_counter() - started) * 1000, torch.cuda.memory_allocated(self.device),
+                    torch.cuda.memory_reserved(self.device))
+                return output
 
-        # Serving never captures. If graph-runner warmup was skipped or this call is
-        # unsupported, eager execution is selected before PCG can mutate state.
-        return self._forward_eager(**kwargs)
+        # Serving never captures. Choose eager before any piece can mutate state.
+        output = self._forward_eager(**kwargs)
+        if trace:
+            reason = 'missing_plan' if descriptor is not None else 'unsupported_inputs'
+            if kwargs['input_ids'].size(1) not in manager.get_capture_token_sizes():
+                reason = 'unmatched_tokens'
+            self._trace_piecewise(step_context, kwargs, reason)
+        return output
 
     @record_function('prepare_inputs_for_generation')
     def prepare_inputs_for_generation(
@@ -337,6 +422,10 @@ class CUDAGraphRunner(GraphRunner):
         super().reset()
         self._full_graph_runners.clear()
         self._packed_block_offsets = None
+        model = self.get_model() if hasattr(self, 'model') else None
+        clear_spec = getattr(model, 'clear_spec_cudagraph_state', None)
+        if clear_spec is not None:
+            clear_spec()
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
         _destroy_deepep_buffer()
@@ -348,6 +437,10 @@ class CUDAGraphRunner(GraphRunner):
         is_decoding = inputs.global_is_decoding()
         dp_meta = inputs.dp_meta
         if is_decoding and dp_meta is not None:
+            model = self.get_model() if hasattr(self, 'model') else None
+            can_graph = getattr(model, 'can_use_decode_cuda_graph', None)
+            if callable(can_graph) and not can_graph(inputs):
+                return inputs
             meta = self.get_meta()
             padding_batch_size = meta.padding_batch_size
             batch_size = inputs.seq_length.size(0)

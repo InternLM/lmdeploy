@@ -24,6 +24,10 @@ class CacheCheckpointInputs:
     kv_save_plan: torch.Tensor | None = None
     state_restore_plan: StateCacheCopyPlan | None = None
     state_save_plan: StateCacheCopyPlan | None = None
+    # Per-entry remaining tokens after save_step parallel to state_save_plan
+    # (0 = exact-end copy after forward; >0 = strictly internal model-populated
+    # save requiring pre-forward dst seeding and skipping post-forward copy).
+    state_save_end_offsets: tuple[int, ...] | None = None
     # Per-row standard ReplaySSM checkpoint publication mask. InputsMaker
     # creates it on the host and the normal H2D payload path moves it once;
     # ModelAgent must not allocate it on the decode stream.
@@ -42,6 +46,12 @@ class CacheCheckpointInputs:
     # One P-sampled, committed first output token per newly admitted PD decode row.
     # Host IDs replay into D's grammar matcher; excludes speculative drafts.
     pd_first_token_ids: tuple[int, ...] | None = None
+    # Host indices only. Flushes precede model work, commits follow final prefill.
+    hot_swa_flush_plan: tuple[tuple[int, int], ...] = ()
+    hot_swa_restore_plan: tuple[tuple[int, int, int], ...] = ()
+    hot_swa_seed_plan: tuple[tuple[int, int, int], ...] = ()
+    hot_swa_commit_plan: tuple[tuple[int, int], ...] = ()
+    hot_swa_write_slots: tuple[int, ...] = ()
     # Per-dispatch Decode KV ownership, independent of Store and SSM saves.
     pd_forward_id: int | None = None
 
@@ -56,6 +66,12 @@ class CacheCheckpointInputs:
         if ((self.ssm_checkpoint_steps is not None or self.ssm_state_access_id is not None)
                 and (self.state_restore_plan is not None or self.state_save_plan is not None)):
             raise ValueError('Compact execution cannot carry legacy state-copy plans.')
+        if self.state_save_end_offsets is not None:
+            if (not isinstance(self.state_save_end_offsets, tuple)
+                    or any(type(off) is not int or off < 0 for off in self.state_save_end_offsets)):
+                raise ValueError('state_save_end_offsets must be a tuple of nonnegative host integers.')
+            if self.state_save_plan is None or len(self.state_save_end_offsets) != len(self.state_save_plan[0]):
+                raise ValueError('state_save_end_offsets must match state_save_plan length.')
 
     @torch.inference_mode()
     def to_device(self, device: str, non_blocking: bool = False):
@@ -81,12 +97,18 @@ class CacheCheckpointInputs:
             kv_save_plan=kv_save_plan,
             state_restore_plan=self.state_restore_plan,
             state_save_plan=self.state_save_plan,
+            state_save_end_offsets=self.state_save_end_offsets,
             replayssm_force_flush=replayssm_force_flush,
             decode_save_plan=decode_save_plan,
             decode_save_id=self.decode_save_id,
             ssm_state_access_id=self.ssm_state_access_id,
             pd_export=self.pd_export,
             pd_first_token_ids=self.pd_first_token_ids,
+            hot_swa_flush_plan=self.hot_swa_flush_plan,
+            hot_swa_restore_plan=self.hot_swa_restore_plan,
+            hot_swa_seed_plan=self.hot_swa_seed_plan,
+            hot_swa_commit_plan=self.hot_swa_commit_plan,
+            hot_swa_write_slots=self.hot_swa_write_slots,
             pd_forward_id=self.pd_forward_id,
         )
 

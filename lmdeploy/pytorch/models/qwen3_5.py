@@ -486,21 +486,37 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         """
         sections = [self.key_dim, self.key_dim, self.value_dim]
 
+        from lmdeploy.pytorch.nn.linear.awq import AwqLinear
+        is_awq = isinstance(mod, AwqLinear)
+
         def qkv_weight_loader(param, loaded_weight):
             if not mod.is_tp:
                 return default_weight_loader(param, loaded_weight)
 
             world_size, rank = mod.get_tp_world_rank()
-            split_sections = sections
-            # scale tensor has dim0 shrunk by block_size
-            if (loaded_weight.dim() == 2
-                    and loaded_weight.shape[0] < sum(sections)):
-                bs = mod.block_size
-                split_sections = [s // bs for s in sections]
+            if is_awq:
+                if any(s % (world_size * mod.elem_per_int) != 0 for s in sections):
+                    raise ValueError(
+                        f'in_proj_qkv sections {sections} must each be divisible by '
+                        f'tp_size * elem_per_int ({world_size * mod.elem_per_int}) for AWQ TP sharding.')
+                weight_type = getattr(param, '_weight_type', None)
+                dim = 0 if loaded_weight.dim() == 1 else 1
+                if weight_type in ('scales', 'bias') or (weight_type == 'qzeros' and param.is_floating_point()):
+                    split_sections = sections
+                else:
+                    split_sections = [s // mod.elem_per_int for s in sections]
+            else:
+                dim = 0
+                split_sections = sections
+                # scale tensor has dim0 shrunk by block_size
+                if (loaded_weight.dim() == 2
+                        and loaded_weight.shape[0] < sum(sections)):
+                    bs = mod.block_size
+                    split_sections = [s // bs for s in sections]
 
-            parts = loaded_weight.split(split_sections, dim=0)
-            parts = [p.chunk(world_size, 0)[rank] for p in parts]
-            loaded_weight = torch.cat(parts, dim=0)
+            parts = loaded_weight.split(split_sections, dim=dim)
+            parts = [p.chunk(world_size, dim)[rank] for p in parts]
+            loaded_weight = torch.cat(parts, dim=dim)
             default_weight_loader(param, loaded_weight)
 
         mod.weight_loader = qkv_weight_loader

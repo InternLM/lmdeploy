@@ -39,9 +39,11 @@ class RecomputeEvictionHelper:
         evictable_seqs: Iterable[SchedulerSequence],
         prealloc_size: int,
         *,
+        require_runtime_state: bool = True,
         require_all_blocks: bool = False,
     ) -> bool:
-        """Try to reclaim enough paging capacity for one sequence."""
+        """Admit KV alone for block-only loads, KV and runtime state for model
+        work."""
         block_manager = self.block_manager
         num_required_blocks = block_manager.num_required_blocks(seq, prealloc_size)
         # Receive retries must not drop sequence ownership or evict checkpoints
@@ -53,7 +55,7 @@ class RecomputeEvictionHelper:
                                   if s.state.can_release_blocks() and not self.load_coordinator.is_remote_ready(s)]
                 if not self._can_reclaim_blocks(missing, evictable_seqs):
                     return False
-        if self._is_ssm:
+        if self._is_ssm and require_runtime_state:
             return self._try_make_ssm_capacity(seq, evictable_seqs, num_required_blocks)
         if block_manager.get_num_free_gpu_blocks() >= num_required_blocks:
             return True

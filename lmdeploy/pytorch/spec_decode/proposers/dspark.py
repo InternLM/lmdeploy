@@ -38,17 +38,26 @@ class DSpark(DFlash):
             raise RuntimeError('DSpark requires the target model for shared modules.')
         if build_model_ctx is not None:
             # External DSpark checkpoints own their quantization and layer exclusions.
-            build_model_ctx = replace(build_model_ctx, quant_config=self.specdecode_config.model_config.quant_config)
+            build_model_ctx = replace(build_model_ctx, quant_config=self.specdecode_config.model_config.quant_config,
+                                      enable_return_routed_experts=False)
+        # A frozen actor only streams the target. Bootstrap the bundled
+        # draft from its own shards even when the target starts empty.
+        if empty_init and getattr(getattr(self.specdecode_config, 'dspark', None), 'bundled_draft', False):
+            from lmdeploy.pytorch.envs import is_v41_mtp_frozen
+            empty_init = not is_v41_mtp_frozen()
         BaseSpecProposer.build_model(self,
                                      empty_init,
                                      target_model=target_model,
                                      build_model_ctx=build_model_ctx)
         self._validate_context_materialization()
-        self.model.set_input_embeddings(target_model.get_input_embeddings())
-        output_head = getattr(target_model, 'head', None)
-        if output_head is None:
-            output_head = getattr(target_model, 'lm_head', None)
-        self.model.set_output_head(output_head)
+        if hasattr(self.model, 'sync_shared_target_weights'):
+            self.model.sync_shared_target_weights(target_model)
+        else:
+            self.model.set_input_embeddings(target_model.get_input_embeddings())
+            output_head = getattr(target_model, 'head', None)
+            if output_head is None:
+                output_head = getattr(target_model, 'lm_head', None)
+            self.model.set_output_head(output_head)
         logger.info('Using target embeddings and %s output head for DSpark draft.',
                     'draft' if self.model.has_own_output_head else 'target')
 
@@ -86,6 +95,40 @@ class DSpark(DFlash):
                      for batch_size in capture_batch_sizes)
         return ProposalWarmupPlan(tuple(cases))
 
+    def prepare_warmup_forward(self, inputs: ModelInputs, cache_engine: CacheEngine):
+        # The plan starts with exactly one context-only prefill. The remaining
+        # cases capture fixed-width draft queries, not verifier context sizes.
+        if self._is_bundled() and not inputs.is_decoding and inputs.input_ids.is_cuda:
+            eager = getattr(getattr(self.model, 'backend_config', None), 'eager_mode', False)
+            self._draft_model().warmup_decode(cache_engine, inputs.input_ids.device, eager_mode=eager)
+        return super().prepare_warmup_forward(inputs, cache_engine)
+
+    def _is_bundled(self) -> bool:
+        return getattr(getattr(self.specdecode_config, 'dspark', None), 'bundled_draft', False)
+
+    def _materialize_context(self, context_inputs, target_hidden, cache_engine, accepted_lengths=None):
+        if self._is_bundled():
+            eager = getattr(getattr(self.model, 'backend_config', None), 'eager_mode', False)
+            return self._draft_model().materialize_context_direct(
+                context_inputs, target_hidden, cache_engine, accepted_lengths=accepted_lengths, eager_mode=eager)
+        return super()._materialize_context(context_inputs, target_hidden, cache_engine)
+
+    def _prepare_context_materialization(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
+        context, hidden, lengths, starts = super()._prepare_context_materialization(model_inputs, extra_inputs)
+        if self._is_bundled():
+            context.state_offsets = model_inputs.state_offsets
+            # DFlash normally labels materialization as prefill. The direct
+            # bundled path needs the true phase to exclude host tail slicing.
+            context.is_decoding = model_inputs.is_decoding
+        return context, hidden, lengths, starts
+
+    def _query_start_positions(self, model_inputs: ModelInputs, context_lengths: torch.Tensor):
+        # Without overrides the draft history is already history + accepted.
+        # Let StepContext derive positions and defer metadata on graph replay.
+        if self._is_bundled() and model_inputs.dp_meta is None and model_inputs.target_position_ids is None:
+            return None
+        return super()._query_start_positions(model_inputs, context_lengths)
+
     def _build_query_inputs(self,
                             model_inputs: ModelInputs,
                             context_lengths: torch.Tensor,
@@ -98,10 +141,12 @@ class DSpark(DFlash):
             (batch_size, query_len), int(self.specdecode_config.mask_token_id))
         query_ids[:, 0] = next_token_ids
         query_history = model_inputs.history_lengths + context_lengths
-        if query_start_positions is None:
-            query_start_positions = query_history
-        query_positions = query_start_positions[:, None] + torch.arange(
-            query_len, device=query_history.device)[None, :]
+        query_positions = None
+        if query_start_positions is not None or not self._is_bundled() or model_inputs.dp_meta is not None:
+            if query_start_positions is None:
+                query_start_positions = query_history
+            query_positions = (query_start_positions[:, None] + torch.arange(
+                query_len, device=query_history.device)[None, :]).reshape(1, -1)
         return model_inputs.clone(
             input_ids=query_ids.reshape(1, -1),
             seq_length=model_inputs.seq_length.new_full((batch_size,), query_len),
@@ -111,14 +156,14 @@ class DSpark(DFlash):
             sum_kv_seqlen=model_inputs.sum_kv_seqlen + batch_size * query_len,
             is_decoding=True,
             target_hidden_states=None,
-            target_position_ids=query_positions.reshape(1, -1),
+            target_position_ids=query_positions,
             target_inputs_embeds=None,
+            state_offsets=model_inputs.state_offsets if self._is_bundled() else None, ssm_state_meta=None,
+            ssm_prefill_meta=None, ssm_source_state_ids=None, state_save_dst_slots=None, state_save_offsets=None,
         )
 
-    async def propose_block(self,
-                            model_inputs: ModelInputs,
-                            extra_inputs: ARSpecExtraInputs,
-                            cache_engine: CacheEngine):
+    async def propose_block(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs,
+                            cache_engine: CacheEngine, sampling_inputs=None):
         """Materialize context and return owned proposal IDs with DP padding
         removed."""
         if cache_engine is None:
@@ -128,27 +173,22 @@ class DSpark(DFlash):
 
         context_inputs, target_hidden, context_lengths, query_starts = \
             self._prepare_context_materialization(model_inputs, extra_inputs)
-        query_inputs = self._build_query_inputs(
-            model_inputs, context_lengths, extra_inputs.next_token_ids,
-            query_start_positions=query_starts)
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
-        local_batch = model_inputs.seq_length.numel()
+        query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
+                                                query_start_positions=query_starts)
+        self._materialize_context(context_inputs, target_hidden, cache_engine,
+                                  **({'accepted_lengths': context_lengths} if self._is_bundled() else {}))
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
-        batch_size = query_inputs.seq_length.numel()
-        sampled = outputs.get('draft_token_ids')
-        if sampled is None:
-            raise RuntimeError(
-                'DSpark draft model must return graph-capturable '
-                'draft_token_ids during decode.')
-        expected_shape = (batch_size, self.num_speculative_tokens)
-        if tuple(sampled.shape) != expected_shape:
-            raise RuntimeError(
-                'DSpark draft_token_ids shape mismatch: '
-                f'{tuple(sampled.shape)} vs {expected_shape}.')
-        # CUDA graph runners reuse one memory pool across capture buckets.
-        # Draft ids survive beyond this forward (for example while new
-        # prefills merge into an existing decode batch), so retaining the
-        # graph-owned view lets another replay overwrite them.  Own the ids
-        # before returning them to ARSpecExtraInputs.
-        return sampled[:local_batch].clone()
+        from ...models.deepseek_v41.dspark import run_dspark_propose_epilogue
+        return run_dspark_propose_epilogue(self, model_inputs, extra_inputs, query_inputs, outputs, sampling_inputs)
+
+    async def propose(self, model_inputs, extra_inputs, sampling_inputs, proposal_ctx=None):
+        # A skipped query must never inherit the previous step's proof.
+        extra_inputs.draft_tokens_tp_synced = False
+        extra_inputs.draft_probs = None
+        res = await super().propose(model_inputs, extra_inputs, sampling_inputs, proposal_ctx=proposal_ctx)
+        res.draft_tokens_tp_synced = self._is_bundled() and extra_inputs.draft_tokens_tp_synced
+        res.draft_confidences = getattr(extra_inputs, 'draft_confidences', None)
+        res.draft_probs, res._draft_probs_base = (
+            getattr(extra_inputs, 'draft_probs', None), getattr(extra_inputs, '_draft_probs_base', None))
+        return res

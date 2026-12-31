@@ -14,6 +14,13 @@ from lmdeploy.utils import get_logger
 logger = get_logger('lmdeploy')
 
 
+def forbid_cuda_sync(strict_tensor_sync: bool = True, *, guard_all_tensors: bool = False, guarded_cpu_sources=()):
+    """Load the decode synchronization guard lazily to avoid the DeviceManager
+    import cycle."""
+    from .devices.cuda_sync_guard import forbid_cuda_sync as guard
+    return guard(strict_tensor_sync, guard_all_tensors=guard_all_tensors, guarded_cpu_sources=guarded_cpu_sources)
+
+
 def get_gpu_memory(device_id: int = None) -> int:
     """Returns the free and total physical memory of the GPU in bytes."""
     import torch

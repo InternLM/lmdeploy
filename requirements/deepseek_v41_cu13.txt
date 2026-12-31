@@ -1,0 +1,4 @@
+-r deepseek_v41.txt
+cuda-bindings>=13.0,<14.0; sys_platform == "linux"
+cuda-python>=13.0,<14.0; sys_platform == "linux"
+nvidia-cutlass-dsl-libs-cu13==4.9.0; sys_platform == "linux"
