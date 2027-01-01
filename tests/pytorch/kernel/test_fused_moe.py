@@ -450,6 +450,112 @@ def test_single_cta_sorted_idx_rejects_too_many_experts():
         _get_sorted_idx_blocks_single_cta(topk_ids, 2049, 8)
 
 
+def test_sorted_idx_strided_flatten_and_extent_validation():
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import (
+        _get_sorted_idx_blocks_parallel,
+        _get_sorted_idx_blocks_single_cta,
+        _get_sorted_idx_single_cta,
+        _get_sorted_idx_triton,
+        _validate_and_flatten_topk_ids,
+        fused_moe_compact_kernel_launcher,
+        fused_moe_kernel_launcher,
+    )
+
+    # Strided (M, 1), (1, K), and expanded 2D views keep non-unit strides under
+    # Tensor.flatten(), so _validate_and_flatten_topk_ids must materialize a
+    # contiguous 1D buffer (#5426, #5427).
+    base = torch.arange(32, dtype=torch.int64) % 8
+    strided_col = base.view(16, 2)[:, :1]
+    assert not strided_col.flatten().is_contiguous()
+    flat_col = _validate_and_flatten_topk_ids(strided_col, 8)
+    assert flat_col.is_contiguous()
+    torch.testing.assert_close(flat_col, strided_col.reshape(-1).clone())
+
+    strided_row = base.view(2, 16)[:1, ::2]
+    assert not strided_row.flatten().is_contiguous()
+    flat_row = _validate_and_flatten_topk_ids(strided_row, 8)
+    assert flat_row.is_contiguous()
+    torch.testing.assert_close(flat_row, strided_row.reshape(-1).clone())
+
+    expanded = torch.tensor([[3]], dtype=torch.int64).expand(8, 1)
+    assert not expanded.flatten().is_contiguous()
+    flat_exp = _validate_and_flatten_topk_ids(expanded, 8)
+    assert flat_exp.is_contiguous()
+    torch.testing.assert_close(flat_exp, torch.full((8, ), 3, dtype=torch.int64))
+
+    # Empty route tensors return zeroed metadata without launching 0-grid kernels.
+    empty_ids = torch.empty((0, 4), dtype=torch.int64)
+    for fn in (_get_sorted_idx_triton, _get_sorted_idx_single_cta):
+        sorted_idx, exp_start, exp_end = fn(empty_ids, 8)
+        assert sorted_idx.numel() == 0
+        assert torch.equal(exp_start, torch.zeros(8, dtype=torch.int32))
+        assert torch.equal(exp_end, torch.zeros(8, dtype=torch.int32))
+
+    _, _, _, block_end_p, _, _ = _get_sorted_idx_blocks_parallel(empty_ids, 8, 4, 2, 16)
+    assert torch.equal(block_end_p, torch.zeros(4, dtype=torch.int32))
+    _, _, _, block_end_s, _, _ = _get_sorted_idx_blocks_single_cta(empty_ids, 8, 16)
+    assert torch.equal(block_end_s, torch.zeros(8, dtype=torch.int32))
+
+    # Extent and dtype validation rejects non-integer IDs and halved metadata.
+    with pytest.raises(ValueError, match='integer dtype'):
+        _get_sorted_idx_triton(torch.zeros((2, 2), dtype=torch.float32), 8)
+    with pytest.raises(ValueError, match='num_experts must be positive'):
+        _get_sorted_idx_triton(torch.zeros((2, 1), dtype=torch.int64), 0)
+    with pytest.raises(ValueError, match='Invalid local expert range'):
+        _get_sorted_idx_blocks_parallel(torch.zeros((2, 2), dtype=torch.int64), 8, 4, 6, 16)
+    with pytest.raises(ValueError, match='block_m must be positive'):
+        _get_sorted_idx_blocks_single_cta(torch.zeros((2, 2), dtype=torch.int64), 8, 0)
+
+    a = torch.empty((4, 16), device='meta', dtype=torch.float16)
+    b = torch.empty((8, 32, 16), device='meta', dtype=torch.float16)
+    c = torch.empty((4, 32), device='meta', dtype=torch.float16)
+    sorted_idx = torch.empty((4, ), device='meta', dtype=torch.int32)
+    short_exp = torch.empty((4, ), device='meta', dtype=torch.int32)
+    full_exp = torch.empty((8, ), device='meta', dtype=torch.int32)
+    with pytest.raises(ValueError, match='exp_start/exp_end extent'):
+        fused_moe_kernel_launcher(a, b, c, sorted_idx, short_exp, full_exp)
+    with pytest.raises(ValueError, match='block_end extent'):
+        fused_moe_compact_kernel_launcher(
+            a,
+            b,
+            c,
+            sorted_idx,
+            full_exp,
+            short_exp,
+            torch.empty((2, ), device='meta', dtype=torch.int32),
+            torch.empty((2, ), device='meta', dtype=torch.int32),
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
+@pytest.mark.parametrize('view_kind', ['sliced_col', 'strided_row', 'col_major', 'expanded'])
+def test_sorted_idx_cuda_strided_views(view_kind):
+    from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import (
+        _get_sorted_idx_blocks_parallel,
+        _get_sorted_idx_blocks_single_cta,
+        _get_sorted_idx_single_cta,
+        _get_sorted_idx_triton,
+    )
+
+    num_experts = 16
+    base = (torch.arange(64, device='cuda', dtype=torch.int64) * 3) % num_experts
+    if view_kind == 'sliced_col':
+        topk_ids = base.view(32, 2)[:, :1]
+    elif view_kind == 'strided_row':
+        topk_ids = base.view(2, 32)[:1, ::2]
+    elif view_kind == 'col_major':
+        topk_ids = base.view(4, 16).T
+    else:
+        topk_ids = torch.tensor([[5]], device='cuda', dtype=torch.int64).expand(16, 1)
+
+    _assert_sorted_idx_metadata(topk_ids, num_experts, _get_sorted_idx_triton(topk_ids, num_experts))
+    _assert_sorted_idx_metadata(topk_ids, num_experts, _get_sorted_idx_single_cta(topk_ids, num_experts))
+    _assert_sorted_idx_block_metadata(
+        topk_ids, num_experts, 16, _get_sorted_idx_blocks_parallel(topk_ids, num_experts, num_experts, 0, 16))
+    _assert_sorted_idx_block_metadata(
+        topk_ids, num_experts, 16, _get_sorted_idx_blocks_single_cta(topk_ids, num_experts, 16))
+
+
 def _get_sorted_idx(topk_idx: torch.Tensor, num_experts: int):
     flatten_topk_idx = topk_idx.flatten()
     sorted_ids = flatten_topk_idx.argsort()
