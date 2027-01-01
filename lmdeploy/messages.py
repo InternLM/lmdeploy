@@ -481,11 +481,23 @@ class TurbomindEngineConfig:
 def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
                                     moe_tp_size: int | None) -> None:
     """Validate the requested or resolved SM90 MegaMoE topology."""
-    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
-        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1), (4, 8, 2)):
+        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1 '
+                         'or DP4 + EP8 + TP2.')
     # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
     if moe_tp_size not in (None, 1):
         raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
+
+
+class _UnsetInt(int):
+    """Integer default sentinel equal to its base int until resolved."""
+
+
+_TRACKED_CACHE_DEFAULTS: dict[str, Any] = {
+    'prefix_cache_state_budget': 0,
+    'prefill_save_alignment': 1024,
+    'prefill_save_last_only': False,
+}
 
 
 @dataclass
@@ -586,7 +598,8 @@ class PytorchEngineConfig:
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
         moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
-            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
+            DeepGEMM MegaMoE supports DP4 + EP4 + TP1, DP8 + EP8 + TP1,
+            or DP4 + EP8 + TP2 on one node.
             Keep moe_tp_size unset or set it to 1. All participating GPUs need
             mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
             It places 72 routed experts per GPU, twice as many as DP8. Size the KV
@@ -604,7 +617,7 @@ class PytorchEngineConfig:
             It can be used to override the default config of the model,
         language_model_only: Whether to run as text-only LLM without loading
             vision/multimodal encoder modules. Default to False.
-        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs']
+        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs', 'processed_logprobs']
         dllm_block_length: Block size of block diffusion model.
         dllm_unmasking_strategy: Dllm unmasking strategy, options:
             ['low_confidence_dynamic', 'low_confidence_static', 'sequential'].
@@ -640,12 +653,12 @@ class PytorchEngineConfig:
     cudagraph_capture_batch_sizes: list[int] | None = None
     thread_safe: bool = False
     enable_prefix_caching: bool = False
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int = _UnsetInt(0)
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
-    prefill_save_alignment: int = 1024
-    prefill_save_last_only: bool = False
+    prefill_save_alignment: int = _UnsetInt(1024)
+    prefill_save_last_only: bool | None = None
     mooncake_state_save_slots: int = 8
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
@@ -683,6 +696,26 @@ class PytorchEngineConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
     moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
+    swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
+    encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
+    hot_swa_pool_slots: int | None = None
+    hot_swa_ttl_sec: float | None = None
+    enable_deterministic: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _TRACKED_CACHE_DEFAULTS:
+            unset = self.__dict__.get('_unset_cache_fields')
+            if unset is None:
+                unset = set()
+                object.__setattr__(self, '_unset_cache_fields', unset)
+            if isinstance(value, _UnsetInt) or value is None:
+                unset.add(name)
+                value = _TRACKED_CACHE_DEFAULTS[name]
+            else:
+                unset.discard(name)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self):
         """Check input validation."""
@@ -905,6 +938,18 @@ class EngineEvent:
 
 
 @dataclass
+class SchedulerPressure:
+    """PyTorch scheduler snapshot in logical GPU blocks and seconds."""
+
+    capacity: int
+    allocated: int
+    used: int
+    preemptions: int
+    oldest_waiting_seconds: float
+    scheduler_id: str | None = None
+
+
+@dataclass
 class ScheduleMetrics:
     active_seqs: int = 0
     waiting_seqs: int = 0
@@ -926,6 +971,7 @@ class ScheduleMetrics:
     pd_queued_seqs: int = 0
     pd_receiving_seqs: int = 0
     pd_ready_seqs: int = 0
+    pressure: SchedulerPressure | None = None
 
 
 @dataclass
@@ -1015,6 +1061,8 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
+        enable_adaptive_verification: Select a prefix of each fixed-width DFlash2
+            proposal for verification on the PyTorch backend.
         dflash_block_size: DFlash query/verify window length. When set, this
             DFlash-specific value overrides ``num_speculative_tokens`` using
             ``num_speculative_tokens = dflash_block_size - 1``.
@@ -1023,9 +1071,27 @@ class SpeculativeConfig:
     model: str = ''
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
+    enable_adaptive_verification: bool = False
+    draft_sample_method: str | None = None
+    confidence_threshold: float | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
+        supported_sample_methods = ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp', 'dspark', 'dflash')
+        if self.draft_sample_method is not None:
+            if self.method not in supported_sample_methods:
+                raise ValueError(
+                    'draft_sample_method is supported only for MTP, dspark, and dflash speculative methods.'
+                )
+            if self.draft_sample_method not in ('greedy', 'probabilistic'):
+                raise ValueError(
+                    f'Unsupported draft_sample_method={self.draft_sample_method!r}; '
+                    'expected "greedy" or "probabilistic".'
+                )
+        if self.confidence_threshold is not None and self.method != 'dspark':
+            raise ValueError('confidence_threshold is supported only when method="dspark".')
+        if self.confidence_threshold is not None and not (0.0 <= float(self.confidence_threshold) <= 1.0):
+            raise ValueError(f'confidence_threshold must be in [0, 1], got {self.confidence_threshold!r}.')
         if self.dflash_block_size is not None:
             if self.method != 'dflash':
                 raise ValueError('dflash_block_size is supported only when method="dflash".')
@@ -1034,3 +1100,9 @@ class SpeculativeConfig:
             # DFlash's complete query contains the current/next target token in
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
+        if self.enable_adaptive_verification:
+            if self.method not in ('dflash', 'dspark'):
+                raise ValueError(
+                    'enable_adaptive_verification requires the dflash or dspark method.')
+            if type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1:
+                raise ValueError('Adaptive verification requires a positive integer num_speculative_tokens.')

@@ -12,8 +12,10 @@ def make_agent(extra=None, world_size=1, rank=0):
     transfer = None if extra is None else KVTransferConfig(
         kv_connector='MooncakeStoreConnector', kv_role='kv_both', kv_connector_extra_config=dict(extra))
     agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.state = SimpleNamespace(is_sleeping=True)
     agent.kv_connector = None
-    agent.dist_config = SimpleNamespace(world_size=world_size)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=world_size)
     agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=object())
     return agent
 
@@ -206,16 +208,18 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
     from contextlib import nullcontext
 
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
 
     agent = make_agent({'rl_weight_versioning': True, 'rl_share_across_engines': shared, 'weight_version': 'private'})
     assert agent.can_reuse_weight_version('private')
-    model = object()
+    model = SimpleNamespace(load_weights=Mock())
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
     agent._split_updated_weights = lambda weights: (weights, [])
     agent.all_context = nullcontext
-    agent._update_params_ipc_tensor = object()
-    agent._update_params_ipc_event = object()
+    bucket = FlattenedTensorBucket([('weight', module.torch.ones(1))])
+    agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+    agent._update_params_ipc_event = Mock()
     finalized = []
     def finalize(target):
         assert target is model
@@ -224,8 +228,9 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
     monkeypatch.setattr(module, 'process_weights_after_loading', finalize)
     monkeypatch.setattr(module.torch.cuda, 'synchronize', lambda: None)
     monkeypatch.setattr(module.torch.cuda, 'empty_cache', lambda: None)
-    payload = base64.b64encode(pickle.dumps([])).decode()
-    request = UpdateParamsRequest(serialized_named_tensors=payload, finished=finished, weight_version=version)
+    payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+    request = UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
+                                  finished=finished, weight_version=version)
     agent.update_params(request)
     actual = agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version']
     if finished:
@@ -434,7 +439,8 @@ def _exercise_partial_ce_map(rank, rendezvous):
                 ok, message = agent.update_weights_from_ipc(request)
             assert not ok and ('invalid endpoint' if peer_error else 'No checkpoint-engine ZMQ handle') in message
             assert worker.update_weights_from_ipc.call_count == int(rank == 0)
-            assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+            # Neither the missing handle nor this mocked receiver performed a write.
+            assert agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
     finally:
         dist.destroy_process_group()
 

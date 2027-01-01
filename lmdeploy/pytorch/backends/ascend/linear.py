@@ -37,5 +37,9 @@ class AscendLinearImpl(LinearImpl):
         """forward."""
         out = linear(x, weight, bias, False)
         if all_reduce:
-            dist.all_reduce(out, group=group)
+            if scatter_size is not None:
+                from lmdeploy.pytorch.distributed import reduce_scatter_by_tp_sizes
+                out = reduce_scatter_by_tp_sizes(out, rank, scatter_size, group=group)
+            else:
+                dist.all_reduce(out, group=group)
         return out

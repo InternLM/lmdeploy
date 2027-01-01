@@ -115,6 +115,8 @@ class FusedMoEW8A8BuildSpec(BuildSpec[FusedMoEW8A8Impl]):
     quant_dtype: torch.dtype | None
     ep_size: int
     ep_group: dist.ProcessGroup | None
+    act_func: Callable | None = None
+    output_scale: float = 1.0
 
 class FusedMoEStaticF8Impl(ABC):
     """Fused MoE static FP8 implementation."""
@@ -265,6 +267,8 @@ class FusedMoEBlockedF8BuildSpec(BuildSpec[FusedMoEBlockedF8Impl]):
 class FusedMoEV4FP4Impl(ABC):
     """DeepSeek-V4 FP4 fused MoE implementation API."""
 
+    prefers_int32_topk_ids: bool = False
+
     @abstractmethod
     def update_weights(
         self,
@@ -305,3 +309,4 @@ class FusedMoEV4FP4BuildSpec(BuildSpec[FusedMoEV4FP4Impl]):
     ep_size: int
     ep_group: dist.ProcessGroup | None
     num_max_dispatch_tokens_per_rank: int
+    enable_v41_mxfp4: bool = False

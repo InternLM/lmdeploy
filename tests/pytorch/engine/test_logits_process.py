@@ -250,3 +250,46 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def test_unfiltered_sampling_skips_sort_and_preserves_greedy_ties(monkeypatch):
+    from lmdeploy.pytorch.engine import logits_process as lp
+
+    logits = torch.tensor([[0., 4., 4.], [2., 1., 0.]], dtype=torch.bfloat16)
+    seeds, offsets = torch.arange(2), torch.arange(2) + 17
+
+    def sample(scores, seed, offset, indices):
+        assert indices is None and seed is seeds and offset is offsets
+        torch.testing.assert_close(scores, logits.float().softmax(1))
+        return torch.tensor([2, 2])
+
+    monkeypatch.setattr(lp, '_multinomial_sampling', sample)
+    monkeypatch.setattr(lp.FusedLogitsProcessor, '_filter_sorted_logits', None)
+    for top_k in (None, [0, 0], [1, 0]):
+        mixed = top_k == [1, 0]
+        policy = lp.SamplingInputs(batch_size=2, max_top_k=0, has_greedy=mixed, random_seeds=seeds,
+                                   random_offsets=offsets, top_p=torch.ones(2),
+                                   top_k=None if top_k is None else torch.tensor(top_k))
+        proc = lp.FusedLogitsProcessor(policy)
+        assert proc.filter_logits(logits) is logits
+        assert proc.sampling(logits).tolist() == ([1, 2] if mixed else [2, 2])
+    assert lp.FusedLogitsProcessor(lp.SamplingInputs()).sampling(logits).tolist() == [1, 0]
+
+
+def test_unbounded_batch_retains_active_filters():
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+
+    for kwargs in (dict(top_k=torch.tensor([0, 2])), dict(top_p=torch.tensor([1., .6]), min_top_p=.6),
+                   dict(min_p=torch.tensor([0., .2]))):
+        policy = SamplingInputs(batch_size=2, max_top_k=0, **kwargs)
+        assert not policy.select_sampling_rows(slice(1, 2)).is_unfiltered()
+        logits = torch.arange(4.).expand(2, 4)
+        scores = FusedLogitsProcessor(policy).filter_logits(logits)
+        torch.testing.assert_close(scores[0], logits[0])
+        assert scores[1, 0].isneginf()
+
+
+def test_default_sampling_identity_indices():
+    from lmdeploy.pytorch.backends.default.multinomial_sampling import DefaultMultinomialSamplingImpl
+
+    assert DefaultMultinomialSamplingImpl().forward(torch.eye(3), None, None).tolist() == [0, 1, 2]

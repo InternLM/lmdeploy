@@ -17,6 +17,8 @@ def _allocate_outputs(draft_token_ids: torch.LongTensor):
 class MacaRejectionSamplingImpl(DefaultRejectionSamplingImpl):
     """Triton rejection sampling on MACA with CPU fallback."""
 
+    supports_target_row_map = False
+
     def forward_greedy(
         self,
         target_token_ids: torch.LongTensor,
@@ -49,6 +51,7 @@ class MacaRejectionSamplingImpl(DefaultRejectionSamplingImpl):
         random_seeds: torch.Tensor,
         random_offsets: torch.Tensor,
         draft_probs: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ):
         if not draft_token_ids.is_cuda:
             return super().forward(
@@ -59,6 +62,7 @@ class MacaRejectionSamplingImpl(DefaultRejectionSamplingImpl):
                 random_seeds=random_seeds,
                 random_offsets=random_offsets,
                 draft_probs=draft_probs,
+                greedy_target_token_ids=greedy_target_token_ids,
             )
 
         from lmdeploy.pytorch.kernels.maca.rejection_sampling import (
@@ -74,7 +78,10 @@ class MacaRejectionSamplingImpl(DefaultRejectionSamplingImpl):
 
         output_token_ids, num_rejected_tokens, last_token_ids = _allocate_outputs(draft_token_ids)
         if is_greedy is not None:
-            target_token_ids = target_logits.argmax(dim=-1)
+            target_token_ids = (
+                greedy_target_token_ids if greedy_target_token_ids is not None
+                else target_logits.argmax(dim=-1)
+            )
             greedy_rejection_sample(
                 output_token_ids,
                 num_rejected_tokens,

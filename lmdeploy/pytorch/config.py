@@ -8,7 +8,13 @@ from typing import Any, Literal
 
 import torch
 
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.messages import (
+    _TRACKED_CACHE_DEFAULTS,
+    KVTransferConfig,
+    PytorchEngineConfig,
+    QuantPolicy,
+    _UnsetInt,
+)
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
@@ -101,7 +107,7 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             `PyTorchEngineConfig.dtype` for detailed info
         device_type (str): The device type. Refer to `PyTorchEngineConfig.device_type` for detailed info
     """
-    quantization_config = getattr(config.hf_config, 'quantization_config', dict())
+    quantization_config = getattr(config.hf_config, 'quantization_config', None) or dict()
     quant_method = quantization_config.get('quant_method', None)
     if quant_method == 'awq':
         logger.debug('set torch_dtype to float16 for awq.')
@@ -188,20 +194,23 @@ class CacheConfig:
     num_state_caches: int = None
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int = _UnsetInt(0)
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
-    prefill_save_alignment: int = 1024
-    prefill_save_last_only: bool = False
+    prefill_save_alignment: int = _UnsetInt(1024)
+    prefill_save_last_only: bool | None = None
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
     prefix_cache_token_lookahead: int = 0
+    # Model-supported non-compact internal prefill checkpoint stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
     states_shapes: list[tuple] = field(default_factory=list)
+    store_state_specs: tuple['StateCacheSpec', ...] | None = None
 
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0
@@ -211,6 +220,66 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
+    swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
+    encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
+    hot_swa_pool_slots: int | None = None
+    hot_swa_ttl_sec: float | None = None
+    swa_alignment: int = 0
+    swa_window_size: int = 0
+    swa_require_exact: bool = False
+    swa_allow_approx_in_exact: bool = False
+    hot_swa_layers: int = 0
+    max_session_len: int | None = None
+    # Extra positions visible to decode kernels before stopping is checked.
+    decode_lookahead: int = 0
+
+    def resolve_session_len(self, session_len: int | None) -> int:
+        """Limit a session to the usable unsharded cache, reserving one spare
+        block."""
+        block_size = self.block_size * self.dcp
+        capacity = (self.num_gpu_blocks - self.num_reserved_gpu_blocks) * block_size
+        if 0 < self.window_size <= capacity:
+            capacity = (1 << 63) - 1
+        limit = capacity - block_size
+        return limit if session_len is None else min(limit, session_len)
+
+    @property
+    def bounded_swa(self) -> bool:
+        return self.swa_alignment > 0 and self.swa_recovery_policy in (
+            'hot_swa_plus_bounded_replay', 'always_bounded_replay')
+
+    @property
+    def hot_swa_enabled(self) -> bool:
+        return (self.bounded_swa and self.enable_prefix_caching
+                and self.swa_recovery_policy == 'hot_swa_plus_bounded_replay' and bool(self.hot_swa_pool_slots))
+
+    def bind_store_state_specs(self, specs):
+        """Resolve the intersection of resumable and transferable named
+        state."""
+        self.store_state_specs = tuple(spec for spec in specs if spec.prefix_checkpoint and spec.store_cacheable)
+
+    @property
+    def has_store_checkpoints(self) -> bool:
+        if self.store_state_specs is not None:
+            return bool(self.store_state_specs)
+        return bool(self.states_shapes) and not self.bounded_swa
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _TRACKED_CACHE_DEFAULTS:
+            unset = self.__dict__.get('_unset_cache_fields')
+            if unset is None:
+                unset = set()
+                object.__setattr__(self, '_unset_cache_fields', unset)
+            if isinstance(value, _UnsetInt) or value is None:
+                unset.add(name)
+                value = _TRACKED_CACHE_DEFAULTS[name]
+            else:
+                unset.discard(name)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self):
         """Post init."""
@@ -247,7 +316,7 @@ class CacheConfig:
     def num_store_state_caches(self) -> int:
         """Reserved tail slots, excluded from runtime and local APC
         allocation."""
-        if self.states_shapes and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
+        if self.has_store_checkpoints and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
             return self.mooncake_state_save_slots
         return 0
 
@@ -276,7 +345,7 @@ class CacheConfig:
     def validate_decode_store_layout(self) -> None:
         """Check the requested policy after the model's state layout is
         resolved."""
-        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None and not self.bounded_swa:
             raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
                              'Remove this option for the legacy layout.')
 
@@ -291,8 +360,16 @@ class CacheConfig:
     @property
     def enable_decode_checkpoints(self) -> bool:
         """Whether an SSM cache owner can save accepted decode states."""
-        return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
+        return bool(self.has_store_checkpoints and (self.enable_prefix_caching or self.num_store_state_caches)
                     and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval))
+
+    @property
+    def lookup_alignment(self) -> int:
+        """Reusable Store boundaries can be coarser than individual KV
+        pages."""
+        if self.has_store_checkpoints:
+            return self.state_lookup_alignment
+        return self.swa_alignment if self.swa_alignment > 0 else self.block_size
 
     @property
     def state_lookup_alignment(self) -> int:
@@ -329,6 +406,7 @@ class DistConfig:
 
     # communication
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    enable_deterministic: bool = False
 
     def __post_init__(self):
         """Post init."""
@@ -408,6 +486,7 @@ class DistConfig:
             enable_microbatch=engine_config.enable_microbatch,
             enable_eplb=engine_config.enable_eplb,
             communication_backend=engine_config.communication_backend,
+            enable_deterministic=getattr(engine_config, 'enable_deterministic', False),
             tp=engine_config.tp,
             dcp=engine_config.dcp,
             attn_tp=engine_config.attn_tp_size,
@@ -626,6 +705,18 @@ class StateCacheSpec:
     prefix_checkpoint: bool = True
 
 
+def validate_moe_backend(model_config: 'ModelConfig', moe_backend: str) -> None:
+    """Validate the model families with SM90 MegaMoE support."""
+    if moe_backend != 'default':
+        hf_cfg = getattr(model_config, 'hf_config', None)
+        model_types = {
+            getattr(hf_cfg, 'model_type', None),
+            getattr(getattr(hf_cfg, 'text_config', None), 'model_type', None),
+        }
+        if not (model_types & {'glm5_next', 'deepseek_v41', 'deepseek_v41_text'}):
+            raise ValueError('SM90 MegaMoE is supported for GLM-5.3-Flash and DeepSeek-V4.1 models.')
+
+
 @dataclass
 class ModelConfig:
     """Config of model."""
@@ -652,6 +743,7 @@ class ModelConfig:
     use_flash_mla: bool = False
     mla_kv_cache_dtype: str | None = None
     mla_index_topk: int | None = None
+    v4_ring_storage_capacity: int | None = None
     # Custom indexers (e.g. GLM KPool) can use the packed MLA cache without NSA.
     supports_mla_fp8_cache: bool = False
     # Custom sparse indexers also need score memory without selecting NSA.
@@ -699,9 +791,19 @@ class ModelConfig:
 
     # update cache config
     update_cache_config_func: Any = None
+    validate_cache_config_func: Callable | None = None
+    draft_weight_names: tuple[str, ...] = ()
+    uses_device_sparse_mla: bool = False
+    # Per-token temporary storage retained for the lifetime of the KV cache.
+    cache_workspace_bytes_per_token: int = 0
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
+
+    # Raw token lookback requested for prefill history seeding.
+    engram_prefix_lookback: int = 0
+    engram_prefix_pad_id: int = 0
+    swa_alignment: int = 0
 
     @property
     def use_mla_fp8_cache(self):
@@ -787,10 +889,10 @@ class ModelConfig:
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )
-        fp32_lm_head = False
+        fp32_lm_head = bool(getattr(model_config, 'fp32_lm_head', False))
         if hf_overrides is not None:
             logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            fp32_lm_head = bool(hf_overrides.get('fp32_lm_head', fp32_lm_head))
             override_hf_config(model_config.hf_config, hf_overrides)
 
         if online_dspark:
@@ -834,18 +936,32 @@ class ModelConfig:
             dist_config = DistConfig()
         tp = dist_config.attn_tp
 
-        model_config = AutoModelConfigBuilder.build(
-            hf_config,
-            model_path,
-            tp=tp,
-            dcp=dist_config.dcp,
-            is_draft_model=is_draft_model,
-            spec_method=spec_method,
-            num_spec_tokens=num_spec_tokens,
-            enable_replayssm=enable_replayssm,
-            replayssm_buffer_len=replayssm_buffer_len,
-            device_type=device_type,
+        is_v41_dspark = (
+            is_draft_model and spec_method == 'dspark'
+            and getattr(hf_config, 'model_type', None) == 'deepseek_v41_dspark'
         )
+        if is_v41_dspark:
+            from lmdeploy.pytorch.models.deepseek_v41.dspark_config import build_v41_dspark_model_config
+            model_config = build_v41_dspark_model_config(
+                hf_config,
+                model_path=model_path,
+                tp=tp,
+                num_spec_tokens=num_spec_tokens,
+            )
+        else:
+            model_config = AutoModelConfigBuilder.build(
+                hf_config,
+                model_path,
+                tp=tp,
+                dcp=dist_config.dcp,
+                dist_config=dist_config,
+                is_draft_model=is_draft_model,
+                spec_method=spec_method,
+                num_spec_tokens=num_spec_tokens,
+                enable_replayssm=enable_replayssm,
+                replayssm_buffer_len=replayssm_buffer_len,
+                device_type=device_type,
+            )
 
         if model_config.k_head_dim is None:
             assert model_config.head_dim is not None
@@ -1003,6 +1119,11 @@ class DSparkConfig:
     markov_head_type: str
     enable_confidence_head: bool
     confidence_head_with_markov: bool
+    bundled_draft: bool = False
+    ring_storage_capacity: int | None = None
+    adaptive_verification_uses_draft_logits: bool = False
+    draft_sample_method: str = 'greedy'
+    confidence_threshold: float | None = None
     dynamic_verify_policy: str = 'fixed'
 
 
@@ -1017,6 +1138,8 @@ class SpecDecodeConfig:
     target_layer_ids: tuple[int, ...] | None = None
     mask_token_id: int | None = None
     dspark: DSparkConfig | None = None
+    enable_adaptive_verification: bool = False
+    draft_sample_method: str = 'greedy'
 
     @classmethod
     def from_config(
@@ -1031,11 +1154,24 @@ class SpecDecodeConfig:
         model_format: str = None,
         hf_overrides: dict[str, Any] = None,
         dist_config: DistConfig = None,
+        enable_adaptive_verification: bool = False,
+        draft_sample_method: str | None = None,
+        confidence_threshold: float | None = None,
     ):
+        if draft_sample_method is not None and draft_sample_method not in ('greedy', 'probabilistic'):
+            raise ValueError(
+                f'Unsupported draft_sample_method={draft_sample_method!r}; '
+                'expected "greedy" or "probabilistic".'
+            )
         if method == 'dspark' and not model:
-            raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
-        block_draft_archs = {'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
-                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
+            from lmdeploy.pytorch.models.deepseek_v41.dspark_config import has_bundled_v41_dspark_config
+            if not has_bundled_v41_dspark_config(
+                    target_model, trust_remote_code=trust_remote_code, allow_remote=target_cache_cfg is not None):
+                raise ValueError('DSpark requires an explicit external draft model for non-bundled targets.')
+        block_draft_archs = {
+            'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
+            'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'], ['DeepseekV41DSparkModel']),
+        }.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '
@@ -1052,17 +1188,21 @@ class SpecDecodeConfig:
                                                    dist_config=dist_config,
                                                    is_draft_model=True,
                                                    spec_method=method,
+                                                   num_spec_tokens=num_speculative_tokens,
                                                    block_size=target_cache_cfg.block_size,
                                                    model_format=None if method == 'dflash' else model_format,
                                                    hf_overrides=None if method == 'dflash' else hf_overrides,
                                                    device_type=target_cache_cfg.device_type,
                                                    )
+        if method == 'dspark' and not model and model_config.hf_config.architectures != ['DeepseekV41DSparkModel']:
+            raise ValueError('DSpark requires an explicit external draft model for non-bundled targets.')
         if block_draft_archs is not None and model_config.hf_config.architectures not in block_draft_archs:
             raise ValueError(f'{method} requires draft architecture {block_draft_archs}; '
                              f'got {model_config.hf_config.architectures!r}.')
         target_layer_ids = None
         mask_token_id = None
         dspark_config = None
+        resolved_draft_sample_method = draft_sample_method or 'greedy'
         if method == 'dflash':
             from lmdeploy.pytorch.spec_decode.dflash_utils import parse_dflash_config
             if target_model is None:
@@ -1096,11 +1236,12 @@ class SpecDecodeConfig:
                 validate_block_draft_cache_config(
                     target_cache_cfg, method, allow_prefix=is_glm5_dflash2_pair(target_model_config, model_config))
             if 'DFlash2DraftModel' in model_config.hf_config.architectures:
+                resolved_draft_sample_method = draft_sample_method or 'probabilistic'
                 draft = model_config.hf_config
                 target = target_model_config.llm_config
-                for field in ('hidden_size', 'vocab_size'):
-                    if getattr(draft, field) != getattr(target, field):
-                        raise ValueError(f'DFlash2 target/draft {field} mismatch.')
+                for attr in ('hidden_size', 'vocab_size'):
+                    if getattr(draft, attr) != getattr(target, attr):
+                        raise ValueError(f'DFlash2 target/draft {attr} mismatch.')
                 if getattr(draft, 'quantization_config', None):
                     raise ValueError('DFlash2 quantized drafts are not supported.')
                 from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config
@@ -1135,6 +1276,8 @@ class SpecDecodeConfig:
                 model_config.hf_config,
                 num_speculative_tokens,
                 target_num_layers=target_num_layers,
+                draft_sample_method=draft_sample_method,
+                confidence_threshold=confidence_threshold,
             )
             validate_dspark_target_config(
                 model_config.hf_config,
@@ -1143,6 +1286,7 @@ class SpecDecodeConfig:
             )
             target_layer_ids = dspark_config.target_layer_ids
             mask_token_id = dspark_config.mask_token_id
+            resolved_draft_sample_method = dspark_config.draft_sample_method
             # Draft model constructors consume normalized values regardless of
             # whether the source checkpoint used Speculators or dspark_* keys.
             for key, value in (
@@ -1152,7 +1296,8 @@ class SpecDecodeConfig:
                     ('dspark_sample_from_anchor',
                      dspark_config.sample_from_anchor),
                     ('dspark_draft_query_len', dspark_config.draft_query_len),
-                    ('dspark_num_speculative_tokens', num_speculative_tokens)):
+                    ('dspark_num_speculative_tokens', num_speculative_tokens),
+                    ('dspark_draft_sample_method', dspark_config.draft_sample_method)):
                 setattr(model_config.hf_config, key, value)
         cache_config = None
         # include medusa
@@ -1164,12 +1309,24 @@ class SpecDecodeConfig:
                                        kernel_block_size=target_cache_cfg.kernel_block_size,
                                        num_cpu_blocks=target_cache_cfg.num_cpu_blocks,
                                        num_gpu_blocks=target_cache_cfg.num_gpu_blocks,
+                                       max_session_len=target_cache_cfg.max_session_len,
+                                       decode_lookahead=target_cache_cfg.decode_lookahead,
                                        cache_max_entry_count=target_cache_cfg.cache_max_entry_count,
                                        max_prefill_token_num=target_cache_cfg.max_prefill_token_num,
                                        cudagraph_capture_batch_sizes=target_cache_cfg.cudagraph_capture_batch_sizes,
                                        device_type=target_cache_cfg.device_type,
                                        quant_policy=target_cache_cfg.quant_policy,
                                        migration_backend=target_cache_cfg.migration_backend)
+            if dspark_config is not None and dspark_config.bundled_draft and (
+                    target_cache_cfg.enable_prefix_caching or target_cache_cfg.use_mooncake_store):
+                cache_config.num_state_caches = target_cache_cfg.num_state_caches
+                cache_config.prefix_cache_state_budget = target_cache_cfg.prefix_cache_state_budget
+                if target_cache_cfg.use_mooncake_store and cache_config.num_state_caches is None:
+                    transfer = target_cache_cfg.kv_transfer_config
+                    tail = target_cache_cfg.mooncake_state_save_slots if transfer and transfer.is_kv_producer else 0
+                    cache_config.num_state_caches = (
+                        target_cache_cfg.max_batches + 2 + target_cache_cfg.prefix_cache_state_budget + tail
+                    )
         obj = cls(
             model=draft_model,
             method=method,
@@ -1180,6 +1337,12 @@ class SpecDecodeConfig:
             target_layer_ids=target_layer_ids,
             mask_token_id=mask_token_id,
             dspark=dspark_config,
+            enable_adaptive_verification=bool(
+                enable_adaptive_verification
+                and dspark_config is not None
+                and dspark_config.enable_confidence_head
+            ),
+            draft_sample_method=resolved_draft_sample_method,
         )
         return obj
 
@@ -1196,6 +1359,7 @@ class QuantizationConfig:
     ignored_layers: list[str] = field(default_factory=list)
     fp8_quant_scope: str | None = None
     hf_quant_config: dict[str, Any] = field(default_factory=dict)
+    expert_dtype: str | None = None
 
     def __post_init__(self):
         """Validate quantization scope."""
@@ -1239,6 +1403,7 @@ class QuantizationConfig:
         weight_block_size = quant_config.get('weight_block_size', None)
         activation_scheme = quant_config.get('activation_scheme', None)
         fp8_quant_scope = quant_config.get('fp8_quant_scope', None)
+        expert_dtype = quant_config.get('expert_dtype', None)
 
         bits = None
         group_size = None
@@ -1289,15 +1454,16 @@ class QuantizationConfig:
             ignored_layers=ignored_layers,
             fp8_quant_scope=fp8_quant_scope,
             hf_quant_config=quant_config,
+            expert_dtype=expert_dtype,
         )
 
-    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear'):
+    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear', *, num_experts: int | None = None):
         """Get quant method for module."""
         if module_kind not in {'linear', 'moe', 'norm'}:
             raise ValueError(f'Unsupported quant module kind: {module_kind}')
         if self.quant_method == 'modelslim':
             from lmdeploy.pytorch.backends.ascend.modelslim import get_modelslim_quant_method
-            return get_modelslim_quant_method(self, prefix, module_kind)
+            return get_modelslim_quant_method(self, prefix, module_kind, num_experts)
         if self.quant_method == 'compressed-tensors':
             if module_kind == 'norm':
                 return None

@@ -18,6 +18,7 @@ from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, Misc
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState, aggregate_weight_update_state
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
@@ -317,7 +318,7 @@ class RayExecutor(ExecutorBase):
                 from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
 
                 self._needs_symm_mem_device_setup = requires_cuda_peer_visibility(
-                    dist_config, backend_config.moe_backend)
+                    dist_config, backend_config.moe_backend, model_config=self.model_config)
                 if self._needs_symm_mem_device_setup:
                     self._cuda_peer_devices = os.environ.get(_envs.CUDA_PEER_DEVICES_ENV)
             logger.info('Init ray cluster.')
@@ -455,6 +456,15 @@ class RayExecutor(ExecutorBase):
         """Update params."""
         self.collective_rpc('update_params', (request, ))
 
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        return aggregate_weight_update_state(self.collective_rpc('get_weight_update_state'))
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return any(self.collective_rpc('has_dirty_weight_update'))
+
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all workers."""
         return self.collective_rpc('get_checkpoint_engine_status')
@@ -466,20 +476,17 @@ class RayExecutor(ExecutorBase):
 
     def _reduce_worker_status(self, results: list[tuple[bool, str]], op_name: str) -> tuple[bool, str]:
         """Reduce worker status results."""
-        successes, messages = zip(*results)
-        if all(successes):
-            return True, messages[0]
-        message = ' | '.join(f'rank{idx}: {message}' for idx, message in enumerate(messages))
-        return False, f'{op_name}: {message}'
+        from ..weight_update import reduce_worker_status
+        return reduce_worker_status(results, op_name)
 
     def init_weights_update_group(self, request: Any):
         """Init disaggregated weights-update process group."""
         results = self.collective_rpc('init_weights_update_group', (request, ))
         return self._reduce_worker_status(results, 'init_weights_update_group')
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
-        results = self.collective_rpc('update_weights_from_distributed', (request, ))
+        results = self.collective_rpc('update_weights_from_distributed', (request, reject_reason))
         return self._reduce_worker_status(results, 'update_weights_from_distributed')
 
     def destroy_weights_update_group(self, request: Any):
@@ -498,18 +505,28 @@ class RayExecutor(ExecutorBase):
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
+        if getattr(self, '_prev_out', None) is not None:
+            await asyncio.gather(*self._prev_out, return_exceptions=True)
+            self._prev_out = None
+            self._prev_inputs = None
         args = (level, ) if weight_version is None else (level, weight_version)
         await self.collective_rpc_async('sleep', args)
         # Workers drain their queues while sleeping, so their driver-side step
         # markers and partially aggregated completions are stale as well.
         self._output_steps.clear()
+        self._prev_out = None
+        self._prev_inputs = None
         self._kv_output_aggregator.clear()
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
         if tags is None or 'kv_cache' in tags:
             self.update_configs()
-        self.collective_rpc('wakeup', (tags, ))
+        capacities = self.collective_rpc('wakeup', (tags, ))
+        if (tags is None or 'kv_cache' in tags) and getattr(self.cache_config, 'bounded_swa', False):
+            expected = self.cache_config.hot_swa_pool_slots if self.cache_config.hot_swa_enabled else 0
+            if any(slots != expected for slots in capacities):
+                raise RuntimeError(f'Hot SWA wakeup capacity mismatch: driver={expected}, workers={capacities}')
 
     def get_input_processor(self):
         """Build cache engine."""
@@ -649,6 +666,8 @@ class RayExecutor(ExecutorBase):
     async def forward_async(self, inputs):
         """Start forward."""
 
+        # Failure while joining N-1 proves N was never submitted.
+        self.may_partially_submit = False
         if self.dag is None:
             self.dag = self._compile_dag()
             self._prev_inputs = None
@@ -672,14 +691,25 @@ class RayExecutor(ExecutorBase):
 
         self._prev_inputs = ray.put(inputs)
         # non-compiled dag would add input object ref, and the ref can not be released in python
+        self.may_partially_submit = True
         self._prev_out = [
             worker.forward_async.remote(self._prev_inputs) for worker in self.workers
         ]
         cache_inputs = inputs.get('cache_inputs')
         access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
-        collect_ranks = inputs.get('kv_connector_metadata') is not None or (cache_inputs is not None
-                                                                            and cache_inputs.pd_export)
+        collect_ranks = (inputs.get('kv_connector_metadata') is not None
+                         or (cache_inputs is not None and (cache_inputs.pd_export
+                                                           or cache_inputs.pd_forward_id is not None)))
         self._output_steps.append((collect_ranks, access_id))
+        if (getattr(self, '_local_ipc', None) is None and self._prev_out is not None
+                and cache_inputs is not None
+                and (cache_inputs.hot_swa_commit_plan or cache_inputs.hot_swa_flush_plan
+                     or cache_inputs.hot_swa_restore_plan)):
+            # Keep the normal one-batch overlap. The driver also joins this
+            # receipt when consuming the last output with no next dispatch.
+            receipt = asyncio.gather(*self._prev_out)
+            self._prev_out = [receipt]
+            return receipt
 
     async def get_output_async(self):
         """Get output async."""
@@ -701,6 +731,8 @@ class RayExecutor(ExecutorBase):
         # owner identity only after every shard completes; dispatch RPCs and
         # leader-only D2H do not establish this condition.
         output = outputs[0]
+        if any(rank.pd_forward_id != output.pd_forward_id for rank in outputs):
+            raise RuntimeError('PD forward completion identity mismatch across workers.')
         if output.pd_state_ids is not None:
             output.pd_state_ids = torch.cat([rank.pd_state_ids for rank in outputs], dim=0)
         if connector_step:

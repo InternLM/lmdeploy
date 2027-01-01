@@ -458,11 +458,12 @@ class MooncakeStoreConfig:
 
 @dataclass(frozen=True)
 class MooncakeStoreRegistration:
-    """One contiguous GPU cache row registered with Mooncake Store."""
+    """Contiguous registration with one or more rows of physical KV blocks."""
 
     name: str
     address: int
     size: int
+    num_rows: int = 1
 
 
 @dataclass(frozen=True)

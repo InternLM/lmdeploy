@@ -34,6 +34,9 @@ def _as_dict(value: Any) -> dict:
 
 
 def _reject_v4(config: Any) -> None:
+    from ..models.deepseek_v41.dspark_config import is_deepseek_v41_bundled_dspark
+    if is_deepseek_v41_bundled_dspark(config):
+        return
     architectures = _get(config, 'architectures', None) or ()
     if (_get(config, 'model_type', None) == 'deepseek_v4'
             or any(arch.startswith('DeepseekV4') for arch in architectures)):
@@ -49,6 +52,9 @@ def prepare_dspark_hf_config(config: Any) -> Any:
     retaining DSpark-specific fields.
     """
     _reject_v4(config)
+    from ..models.deepseek_v41.dspark_config import is_deepseek_v41_bundled_dspark, prepare_v41_dspark_hf_config
+    if is_deepseek_v41_bundled_dspark(config):
+        return prepare_v41_dspark_hf_config(config)
     architectures = list(_get(config, 'architectures', None) or [])
     speculators_type = _get(config, 'speculators_model_type', None)
     is_raw = speculators_type == 'dspark' or 'DSparkDraftModel' in architectures
@@ -121,19 +127,21 @@ def _validate_layer_ids(layer_ids: Any, target_num_layers: int) -> tuple[int, ..
     return result
 
 
-def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int,
-                        target_num_layers: int) -> DSparkConfig:
-    """Parse an external Speculators or native DSpark draft."""
+def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int, target_num_layers: int, *,
+                        draft_sample_method: str | None = None, confidence_threshold: float | None = None):
+    """Parse an external Speculators, native, or bundled V4.1 DSpark draft."""
     if (isinstance(num_speculative_tokens, bool)
             or not isinstance(num_speculative_tokens, int)
             or num_speculative_tokens < 1):
         raise ValueError('DSpark num_speculative_tokens must be a positive integer.')
 
+    from ..models.deepseek_v41.dspark_config import is_deepseek_v41_bundled_dspark
+    bundled = is_deepseek_v41_bundled_dspark(draft_hf_config)
     architectures = list(_get(draft_hf_config, 'architectures', None) or [])
-    raw_speculators = (
+    raw_speculators = (not bundled and (
         _get(draft_hf_config, 'speculators_model_type', None) == 'dspark'
         or _get(draft_hf_config, 'transformer_layer_config', None) is not None
-        or 'DSparkDraftModel' in architectures)
+        or 'DSparkDraftModel' in architectures))
     nested_dspark = _as_dict(_get(draft_hf_config, 'dspark_config', None))
     block_capacity = _get(draft_hf_config, 'block_size', None)
     mask_token_id = _get(draft_hf_config, 'mask_token_id',
@@ -189,9 +197,6 @@ def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int,
     if (isinstance(draft_vocab_size, bool) or not isinstance(draft_vocab_size, int)
             or draft_vocab_size <= 0):
         raise ValueError(f'DSpark draft_vocab_size must be positive, got {draft_vocab_size}.')
-    enable_confidence_head = bool(_get(draft_hf_config, 'enable_confidence_head', False))
-    confidence_head_with_markov = bool(
-        _get(draft_hf_config, 'confidence_head_with_markov', True))
     return DSparkConfig(
         target_layer_ids=target_layer_ids,
         mask_token_id=mask_token_id,
@@ -202,8 +207,13 @@ def parse_dspark_config(draft_hf_config: Any, num_speculative_tokens: int,
         draft_vocab_size=draft_vocab_size,
         markov_rank=markov_rank,
         markov_head_type=markov_head_type,
-        enable_confidence_head=enable_confidence_head,
-        confidence_head_with_markov=confidence_head_with_markov,
+        enable_confidence_head=bool(_get(draft_hf_config, 'enable_confidence_head', bundled)),
+        confidence_head_with_markov=bool(_get(draft_hf_config, 'confidence_head_with_markov', True)),
+        bundled_draft=bundled,
+        ring_storage_capacity=_get(draft_hf_config, 'v41_dspark_ring_capacity', None),
+        adaptive_verification_uses_draft_logits=False,
+        draft_sample_method=(draft_sample_method or ('probabilistic' if bundled else 'greedy')),
+        confidence_threshold=confidence_threshold,
     )
 
 
@@ -212,8 +222,11 @@ def validate_dspark_target_config(
     target_hf_config: Any,
     resolved: DSparkConfig,
 ) -> None:
-    """Validate the external draft's declared target contract."""
+    """Validate the external or bundled draft's declared target contract."""
     _reject_v4(target_hf_config)
+    is_v41_target = _get(target_hf_config, 'model_type', None) in ('deepseek_v41', 'deepseek_v41_text')
+    if is_v41_target != getattr(resolved, 'bundled_draft', False):
+        raise ValueError('DeepSeek-V4.1 DSpark requires its bundled DeepSeek-V4.1 draft and target.')
     verifier = _get(_get(draft_hf_config, 'speculators_config', None), 'verifier', None)
     expected_archs = _get(verifier, 'architectures', None)
     if expected_archs and not set(expected_archs).intersection(_get(target_hf_config, 'architectures', ()) or ()):
@@ -279,6 +292,10 @@ def validate_dspark_prefix_config(model_config, cache_config, specdecode_config,
     if family == 'glm5_next' and dist_config.enable_microbatch:
         raise ValueError('GLM-5.3 DSpark does not support microbatch overlap.')
     if not (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store and model_config.states_shapes)):
+        return
+    if family in ('deepseek_v41', 'deepseek_v41_text'):
+        from ..models.deepseek_v41.dspark_config import validate_v41_dspark_prefix_config
+        validate_v41_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         return
     if family == 'glm5_next' and (cache_config.prefix_cache_decode_save_first
                                   or cache_config.prefix_cache_decode_state_interval):

@@ -18,8 +18,14 @@ class DefaultOpsBackend(OpsBackend):
         """Build a typed operator implementation."""
         from ..activation import GeluAndMulBuildSpec, SiluAndMulBuildSpec
         from ..apply_rotary_emb import ApplyRotaryEmbBuildSpec
+        from ..attention import V41AttentionBuildSpec
         from ..awq_modules import LinearW4A16BuildSpec
+        from ..blockedf8_modules import V41GroupedWoABuildSpec
+        from ..compressor import V41CompressorBuildSpec
+        from ..dspark import DSparkOpsBuildSpec
         from ..embedding import EmbeddingBuildSpec
+        from ..hc_prepost import HCPrePostBuildSpec
+        from ..indexer import V41IndexerBuildSpec
         from ..linear import LinearBuildSpec
         from ..moe import SoftmaxTopKBuildSpec
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
@@ -27,9 +33,32 @@ class DefaultOpsBackend(OpsBackend):
         from ..norm import LayerNormBuildSpec, RMSNormBuildSpec, RMSNormGatedBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
         from ..rotary_embedding import RotaryEmbeddingBuildSpec
+        from ..v41_engram import V41EngramOpsBuildSpec
+
+        if isinstance(spec, V41AttentionBuildSpec):
+            from .v41_attention import DefaultV41AttentionImpl
+            return cast(ImplT, DefaultV41AttentionImpl(spec, deterministic=enable_deterministic))
+        if isinstance(spec, V41CompressorBuildSpec):
+            from .v41_compressor import DefaultV41CompressorImpl
+            return cast(ImplT, DefaultV41CompressorImpl())
+        if isinstance(spec, V41IndexerBuildSpec):
+            from .v41_indexer import DefaultV41IndexerImpl
+            return cast(ImplT, DefaultV41IndexerImpl(spec))
+        if isinstance(spec, V41GroupedWoABuildSpec):
+            from .blockedf8_modules import DefaultV41GroupedWoAImpl
+            return cast(ImplT, DefaultV41GroupedWoAImpl())
+        if isinstance(spec, V41EngramOpsBuildSpec):
+            from .v41_engram import DefaultV41EngramOpsImpl
+            return cast(ImplT, DefaultV41EngramOpsImpl())
+        if isinstance(spec, DSparkOpsBuildSpec):
+            from .dspark import DefaultDSparkOpsImpl
+            return cast(ImplT, DefaultDSparkOpsImpl())
+        if isinstance(spec, HCPrePostBuildSpec):
+            from .hc_prepost import DefaultHCPrePostImpl
+            return cast(ImplT, DefaultHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps))
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import DefaultSiluAndMulImpl
-            return cast(ImplT, DefaultSiluAndMulImpl(spec.inplace))
+            return cast(ImplT, DefaultSiluAndMulImpl(spec.inplace, spec.swiglu_limit))
         if isinstance(spec, GeluAndMulBuildSpec):
             from .activation import DefaultGeluAndMulImpl
             return cast(ImplT, DefaultGeluAndMulImpl(spec.approximate))

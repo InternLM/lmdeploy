@@ -1542,7 +1542,7 @@ def test_glm_mtp_store_roundtrip_restores_joint_cache_without_raw_tails(tmp_path
                      mooncake_state_save_slots=1, prefill_save_alignment=64,
                      enable_replayssm=replay_len is not None, replayssm_buffer_len=replay_len or 16)
     states = StateCacheEngine(config, model_config)
-    indexer = SimpleNamespace(index_kpool=4, head_dim=8, cache_dtype=cache_dtype)
+    indexer = SimpleNamespace(index_kpool=4, head_dim=8, cache_dtype=cache_dtype, paged_bf16_cache=False)
     draft = SimpleNamespace(_TOKEN_CACHE=Glm5NextMTPAttention._TOKEN_CACHE, indexer=indexer)
     context = BlockCacheRequestContext(BlockCacheGeometry(64, 64))
     requests = (KPoolIndexer.get_block_cache_requests(indexer, context) * 2
@@ -2088,6 +2088,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     monkeypatch.setattr(worker_module, '_get_local_hostname', lambda: 'localhost')
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
     agent.cache_config = cfg
+    agent.backend_config = SimpleNamespace(eager_mode=False)
     agent.state = module.SleepWakeupState(is_sleeping=False)
     agent.dist_config = SimpleNamespace(world_size=2, dp=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
@@ -2109,7 +2110,10 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     peer = 'different'
 
     def gather(out, local, group):
-        out[:] = [local, (peer, None)]
+        if isinstance(local, tuple) and len(local) == 2 and isinstance(local[0], str):
+            out[:] = [local, (peer, None)]
+        else:
+            out[:] = [local, local]
 
     monkeypatch.setattr(module.dist, 'all_gather_object', gather)
 

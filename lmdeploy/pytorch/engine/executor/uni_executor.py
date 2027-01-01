@@ -6,6 +6,7 @@ from lmdeploy.pytorch.devices import DeviceContext
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
 from lmdeploy.utils import get_logger
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
@@ -33,7 +34,8 @@ class UniExecutor(ExecutorBase):
                          model_config=model_config,
                          cache_config=cache_config,
                          backend_config=backend_config,
-                         dist_config=DistConfig(),
+                         dist_config=DistConfig(
+                             enable_deterministic=getattr(backend_config, 'enable_deterministic', False)),
                          misc_config=misc_config,
                          adapters=adapters,
                          device_type=device_type,
@@ -87,6 +89,15 @@ class UniExecutor(ExecutorBase):
         """Build cache engine."""
         self.model_agent.build_cache_engine()
 
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        return self.model_agent.get_weight_update_state()
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return self.model_agent.has_dirty_weight_update()
+
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness."""
         return [self.model_agent.get_checkpoint_engine_status()]
@@ -94,6 +105,9 @@ class UniExecutor(ExecutorBase):
     def update_weights_from_ipc(self, request, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
         return self.model_agent.update_weights_from_ipc(request, reject_reason)
+
+    def update_weights_from_distributed(self, request, reject_reason: str | None = None):
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def warmup(self):
         self.model_agent.warmup()

@@ -346,7 +346,7 @@ def configure_runai_streamer(extra_config: dict | None = None, env: dict | None 
         env['AWS_ENDPOINT_URL_S3'] = env['RUNAI_STREAMER_S3_ENDPOINT']
 
 
-def _get_runai_metadata_signature(model_uri: str) -> str:
+def _get_runai_metadata_signature(model_uri: str, *, single_files: set[str] | None = None) -> str:
     """Fingerprint remote metadata without downloading checkpoint weights."""
     import fnmatch
     import hashlib
@@ -370,6 +370,7 @@ def _get_runai_metadata_signature(model_uri: str) -> str:
         config['signature_version'] = UNSIGNED
     client = boto3.client('s3', endpoint_url=get_runai_s3_endpoint(), config=Config(**config) if config else None)
     records = []
+    weights = set()
     continuation = None
     while True:
         request = {'Bucket': parsed.netloc, 'Prefix': prefix}
@@ -378,6 +379,9 @@ def _get_runai_metadata_signature(model_uri: str) -> str:
         page = client.list_objects_v2(**request)
         for item in page.get('Contents', ()):
             relative = item['Key'][len(prefix):]
+            # Unsharded checkpoints have no index. Cache names only, never weight data or ETags.
+            if relative in ('model.safetensors', 'quant_model_weights.safetensors'):
+                weights.add(relative)
             basename = relative.rsplit('/', 1)[-1]
             if basename and any(fnmatch.fnmatchcase(basename, pattern) for pattern in _RUNAI_METADATA_PATTERNS):
                 records.append((relative, item.get('ETag'), item.get('Size'),
@@ -387,6 +391,9 @@ def _get_runai_metadata_signature(model_uri: str) -> str:
         continuation = page['NextContinuationToken']
     if not records:
         raise FileNotFoundError(f'S3 model metadata was not found: {model_uri}')
+    if single_files is not None:
+        single_files.update(weights)
+    records.extend((name,) for name in weights)
     payload = json.dumps(sorted(records), separators=(',', ':'))
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -411,7 +418,8 @@ def _get_runai_s3_model(model_uri: str, download_dir: str | None = None) -> str:
     os.makedirs(cache_root, exist_ok=True)
     endpoint = get_runai_s3_endpoint()
     cache_key = hashlib.sha256(f'{endpoint or ""}\0{model_uri}'.encode()).hexdigest()
-    metadata_signature = _get_runai_metadata_signature(model_uri)
+    single_files = set()
+    metadata_signature = _get_runai_metadata_signature(model_uri, single_files=single_files)
     model_name = re.sub(r'[^A-Za-z0-9._-]', '-', model_uri.rstrip('/').rsplit('/', 1)[-1])[:64]
     model_dir = os.path.join(cache_root, f's3-{cache_key[:16]}-{metadata_signature}-{model_name}')
     with open(model_dir + '.lock', 'a') as lock:
@@ -432,13 +440,13 @@ def _get_runai_s3_model(model_uri: str, download_dir: str | None = None) -> str:
                 raise RuntimeError(f'S3 model metadata changed during download; retry: {model_uri}')
             with open(os.path.join(staging, _RUNAI_SOURCE_FILE), 'w', encoding='utf-8') as f:
                 json.dump({'model_uri': model_uri, 's3_endpoint': endpoint,
-                           'metadata_signature': metadata_signature}, f)
+                           'metadata_signature': metadata_signature, 'single_files': sorted(single_files)}, f)
             os.rename(staging, model_dir)
     return model_dir
 
 
-def get_runai_model_uri(model_dir: str) -> str | None:
-    """Return the S3 weight source recorded by get_model, if any."""
+def get_runai_model_source(model_dir: str) -> dict | None:
+    """Read and validate the S3 metadata cache marker, if any."""
     import json
     import os
 
@@ -459,7 +467,13 @@ def get_runai_model_uri(model_dir: str) -> str | None:
     if data['s3_endpoint'] != get_runai_s3_endpoint():
         raise ValueError(f'Run:ai metadata cache belongs to a different S3 endpoint: {model_dir}. '
                          f'Pass {model_uri} to prepare metadata for the current endpoint.')
-    return model_uri
+    return data
+
+
+def get_runai_model_uri(model_dir: str) -> str | None:
+    """Return the S3 weight source recorded by get_model, if any."""
+    source = get_runai_model_source(model_dir)
+    return source['model_uri'] if source is not None else None
 
 
 def is_runai_model(model_path: str) -> bool:

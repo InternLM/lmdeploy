@@ -619,3 +619,98 @@ def test_parse_multimodal_item_normalizes_missing_content():
     assert out_messages[0]['content'] == ''
     assert out_messages[0]['tool_calls'] == messages[0]['tool_calls']
     assert all(isinstance(m, dict) and 'role' in m and 'content' in m for m in out_messages)
+
+
+@pytest.mark.parametrize('prompt', ['x' * 2048, 'x' * 262144, [dict(role='user', content='a')] * 3])
+def test_heavy_text_processing_yields_to_loop(monkeypatch, prompt):
+    import threading
+    from types import SimpleNamespace
+
+    main = threading.get_ident()
+    release = threading.Event()
+    calls = []
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def merge(msg, **kwargs):
+            calls.append(('merge', threading.get_ident()))
+            return msg
+
+        def render(messages, **kwargs):
+            calls.append(('render', threading.get_ident()))
+            return 'rendered'
+
+        def encode(text, add_bos):
+            calls.append(('encode', threading.get_ident()))
+            assert text == 'rendered' and add_bos
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=3)
+            return [7, 3]
+
+        processor = MultimodalProcessor(SimpleNamespace(encode=encode), SimpleNamespace(messages2prompt=render))
+        monkeypatch.setattr(processor, 'merge_message_content', merge)
+        task = asyncio.create_task(processor.get_prompt_input(prompt, True))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            assert not task.done()
+        finally:
+            release.set()
+        assert await task == dict(prompt='rendered', input_ids=[7, 3])
+
+    asyncio.run(check())
+    assert [stage for stage, _ in calls] == (['merge'] * 3 if isinstance(prompt, list) else []) + ['render', 'encode']
+    assert all(thread != main for _, thread in calls)
+
+
+def test_short_string_inline_and_worker_errors_propagate():
+    import threading
+    from types import SimpleNamespace
+
+    main = threading.get_ident()
+
+    def encode(text, **kwargs):
+        if text == 'short':
+            assert threading.get_ident() == main
+            return [1]
+        raise ValueError('bad input')
+
+    processor = MultimodalProcessor(SimpleNamespace(encode=encode), None)
+    assert asyncio.run(processor.get_prompt_input('short', False))['input_ids'] == [1]
+    with pytest.raises(ValueError, match='bad input'):
+        asyncio.run(processor.get_prompt_input('x' * 8192, False))
+
+
+def test_auxiliary_text_encoding_off_loop():
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi import APIRouter
+
+    from lmdeploy.serve.openai.endpoints.auxiliary import register
+    from lmdeploy.serve.openai.protocol import EncodeRequest, PoolingRequest, PPLRequest
+
+    main = threading.get_ident()
+
+    def encode(text, add_bos=True):
+        assert threading.get_ident() != main
+        return [int(add_bos), len(text)]
+
+    engine = SimpleNamespace(tokenizer=SimpleNamespace(encode=encode), model_name='mock',
+                             chat_template=SimpleNamespace(get_prompt=lambda s: 'user ' + s),
+                             async_get_ppl=AsyncMock(return_value=3.0),
+                             async_get_reward_score=AsyncMock(return_value=[1., 2.]))
+    router = APIRouter()
+    register(router, SimpleNamespace(async_engine=engine))
+    endpoints = {route.path: route.endpoint for route in router.routes}
+    texts = ['x' * 8192, 'abc']
+    req = EncodeRequest(input=texts, do_preprocess=True, add_bos=False)
+    encoded = asyncio.run(endpoints['/v1/encode'](req))
+    assert encoded.input_ids == [[0, 8197], [0, 8]] and encoded.length == [2, 2]
+    assert asyncio.run(endpoints['/v1/encode'](EncodeRequest(input=texts[0]))).input_ids == [1, 8192]
+    asyncio.run(endpoints['/pooling'](PoolingRequest(input=texts)))
+    engine.async_get_reward_score.assert_awaited_once_with([[1, 8192], [1, 3]])
+    asyncio.run(endpoints['/get_ppl'](PPLRequest(input=texts[0])))
+    engine.async_get_ppl.assert_awaited_once_with([1, 8192])

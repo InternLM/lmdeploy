@@ -20,6 +20,7 @@ import torch.multiprocessing as mp
 
 from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState, aggregate_weight_update_state
 from lmdeploy.utils import get_logger, try_import_deeplink
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
@@ -340,8 +341,8 @@ class MPExecutor(ExecutorBase):
                        receiver_mask: int = 0xff,
                        return_mask: int = 0xff):
         """Collective rpc."""
-        if method == 'can_reuse_weight_version':
-            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
+        if method in ('can_reuse_weight_version', 'get_weight_update_state', 'has_dirty_weight_update'):
+            raise ValueError(f'Use {method}() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
@@ -371,8 +372,8 @@ class MPExecutor(ExecutorBase):
                                    receiver_mask: int = 0xff,
                                    return_mask: int = 0xff):
         """Collective rpc."""
-        if method == 'can_reuse_weight_version':
-            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
+        if method in ('can_reuse_weight_version', 'get_weight_update_state', 'has_dirty_weight_update'):
+            raise ValueError(f'Use {method}() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
@@ -432,11 +433,18 @@ class MPExecutor(ExecutorBase):
     @staticmethod
     def _reduce_worker_status(results: list[tuple[bool, str]], op_name: str) -> tuple[bool, str]:
         """Reduce status tuples returned by all model workers."""
-        successes, messages = zip(*results)
-        if all(successes):
-            return True, messages[0]
-        message = ' | '.join(f'rank{idx}: {message}' for idx, message in enumerate(messages))
-        return False, f'{op_name}: {message}'
+        from ..weight_update import reduce_worker_status
+        return reduce_worker_status(results, op_name)
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        states = self._version_checks.submit(self._control_votes, 'get_weight_update_state', ()).result()
+        return aggregate_weight_update_state(states)
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return self.get_weight_update_state()[0]
 
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all workers."""
@@ -446,6 +454,10 @@ class MPExecutor(ExecutorBase):
         """Receive weights through checkpoint-engine CUDA IPC."""
         results = self.collective_rpc('update_weights_from_ipc', args=(request, reject_reason))
         return self._reduce_worker_status(results, 'update_weights_from_ipc')
+
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
+        results = self.collective_rpc('update_weights_from_distributed', args=(request, reject_reason))
+        return self._reduce_worker_status(results, 'update_weights_from_distributed')
 
     def warmup(self):
         """Build cache engine."""
@@ -459,24 +471,29 @@ class MPExecutor(ExecutorBase):
         return await loop.run_in_executor(self._version_checks, self._check_version, weight_version)
 
     def _check_version(self, weight_version: str) -> bool:
-        """Read one vote per worker on pipes reserved for version checks."""
+        votes = self._control_votes('can_reuse_weight_version', (weight_version,))
+        return bool(votes) and all(votes)
+
+    def _control_votes(self, method: str, args: tuple) -> list:
+        """Read tagged worker replies without touching the output prefetch
+        buffers."""
         vote_id = uuid4().hex
         deadline = monotonic() + _VERSION_VOTE_TIMEOUT
         mask = (1 << len(self._version_readers)) - 1
-        command = dict(method='can_reuse_weight_version', args=(weight_version,), return_mask=0,
+        command = dict(method=method, args=args, return_mask=0,
                        version_vote_id=vote_id)
         self.comm_buf.send(command, mask, timeout=_VERSION_VOTE_TIMEOUT)
-        unanimous = bool(self._version_readers)
+        votes = []
         for rank, reader in enumerate(self._version_readers):
             while (remaining := deadline - monotonic()) > 0 and reader.poll(remaining):
                 reply_id, vote = reader.recv()
                 if reply_id == vote_id:
-                    unanimous &= vote
+                    votes.append(vote)
                     break
                 # Late reply from a timed-out check. Never use it for this request.
             else:
-                raise TimeoutError(f'MP worker {rank} timed out checking the Store weight version')
-        return unanimous
+                raise TimeoutError(f'MP worker {rank} timed out checking {method}')
+        return votes
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
@@ -711,7 +728,8 @@ class ExecutorProc:
 
             logger.debug(f'proc[{proc_id}] call method: <{method}>.')
             if 'version_vote_id' in command:
-                assert method == 'can_reuse_weight_version' and return_mask == 0 and not call_async
+                assert method in ('can_reuse_weight_version', 'get_weight_update_state')
+                assert return_mask == 0 and not call_async
                 version_writer.send((command['version_vote_id'], func(*args, **kwargs)))
             elif call_async:
                 event_loop.create_task(self._task_wrapper(func, args, kwargs, need_return, ret_buf))

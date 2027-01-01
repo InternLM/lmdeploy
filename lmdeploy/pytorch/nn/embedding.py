@@ -89,13 +89,19 @@ class ParallelEmbedding(nn.Module):
                                     requires_grad=False)
         return weight
 
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        # Module.to_empty and some device moves replace Parameter objects.
+        for param in self.parameters(recurse=False):
+            if not hasattr(param, 'weight_loader'):
+                param.weight_loader = self.weight_loader
+        return result
+
     def _weight_loader_tp_rowwise(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader for rowwise embedding."""
-        shard_size = self.vocab_size_padded
-        if self.end_index > loaded_weight.shape[0]:
-            shard_size = loaded_weight.shape[0] - self.start_index
-
-        loaded_weight = loaded_weight.narrow(0, self.start_index, shard_size)
+        # The last shard can be partially or entirely padding. A slice also
+        # handles start_index beyond the unpadded vocabulary.
+        loaded_weight = loaded_weight[self.start_index:self.end_index]
         loaded_weight = loaded_weight.to(param.device)
         param[:loaded_weight.shape[0]].data.copy_(loaded_weight)
         param[loaded_weight.shape[0]:].data.fill_(0)
@@ -184,6 +190,16 @@ class ParallelLMHead(ParallelEmbedding):
         if self._logits_gather_workspace is not None:
             self._logits_gather_workspace.reset(self.weight.device, self.weight.dtype)
         return result
+
+    def release_gather_workspace(self):
+        """Retire the optional arena after graph runners have been reset."""
+        if self._logits_gather_workspace is not None:
+            self._logits_gather_workspace.close()
+
+    def prepare_gather_workspace(self):
+        """Collectively re-admit the arena outside graph capture."""
+        if self._logits_gather_workspace is not None:
+            self._logits_gather_workspace.prepare()
 
     def get_local_logits(self, hidden_states: torch.Tensor):
         """Compute logits for the vocabulary shard owned by this rank."""

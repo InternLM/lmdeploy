@@ -15,6 +15,13 @@ if TYPE_CHECKING:
     SeqList = list[SchedulerSequence]
 
 
+def effective_accepted_lengths(raw: torch.Tensor, stop_pos: torch.Tensor | None) -> torch.Tensor:
+    """Count forwarded inputs retained after an inclusive generation stop."""
+    if stop_pos is None:
+        return raw
+    return torch.where(stop_pos >= 0, torch.minimum(raw, stop_pos + 1), raw)
+
+
 def to_device(self, device: str, non_blocking: bool = False):
     """To device."""
     out_dict = dict()

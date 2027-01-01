@@ -1,12 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # adapted from https://github.com/vllm-project/vllm/blob/main/vllm/v1/metrics/stats.py
 
+import math
 import time
 from dataclasses import dataclass
 
 import numpy as np
 
-from lmdeploy.messages import EngineEvent, EngineOutput, ResponseType, ScheduleMetrics
+from lmdeploy.messages import EngineEvent, EngineOutput, ResponseType, ScheduleMetrics, SchedulerPressure
 
 
 @dataclass
@@ -32,7 +33,8 @@ class SchedulerStats:
         num_cancelled_reqs: the number of cancelled requests since server start.
         num_aborted_reqs: the number of aborted requests since server start.
         num_errored_reqs: the number of requests that end with errors since server start.
-        num_api_routed_reqs: the number of requests routed to request handles.
+        num_api_routed_reqs: checked-out ordinary and PD receive handles.
+        num_api_waiting_reqs: requests waiting for an ordinary handle.
 
         # Engine core
         num_running_reqs: Engine core, currently executing requests.
@@ -57,6 +59,7 @@ class SchedulerStats:
     num_aborted_reqs: int = 0
     num_errored_reqs: int = 0
     num_api_routed_reqs: int = 0
+    num_api_waiting_reqs: int = 0
 
     # engine core
     num_running_reqs: int = 0
@@ -75,6 +78,8 @@ class SchedulerStats:
     external_prefix_cache_loaded_tokens: int = 0
     external_prefix_cache_load_failures: int = 0
     external_prefix_cache_save_failures: int = 0
+    scheduler_tick: int = 0
+    pressure: SchedulerPressure | None = None
 
     @property
     def num_failed_reqs(self) -> int:
@@ -87,11 +92,6 @@ class SchedulerStats:
     @property
     def num_uncompleted_reqs(self) -> int:
         return self.num_total_reqs - self.num_completed_reqs
-
-    @property
-    def num_api_waiting_reqs(self) -> int:
-        """The number of requests waiting for free request handles."""
-        return self.num_uncompleted_reqs - self.num_api_routed_reqs
 
     def __repr__(self):
         return ('SchedulerStats(\n'
@@ -119,6 +119,8 @@ class SchedulerStats:
                 ')')
 
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
+        self.scheduler_tick = scheduled_metrics.scheduler_tick
+        self.pressure = scheduled_metrics.pressure
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
         self.num_pd_queued_reqs = scheduled_metrics.pd_queued_seqs
@@ -157,7 +159,7 @@ class RequestStats:
                 It will be updated by IterationStats.update_from_output.
             lastest_token_time (float): Time when the latest token is generated.
                 It will be updated by IterationStats.update_from_output.
-            finish_time (float): Time when a request finishes generation.
+            finish_time (float): Time when the API receives the final response.
                 It will be updated by IterationStats.update_from_output.
             finish_reason (ResponseType): The reason why the request finished.
         """
@@ -166,12 +168,16 @@ class RequestStats:
 
         self.generation_tokens: int = 0
         self.cached_tokens: int = 0
+        self.pd_import = False
+        self.invalid_token_time = False
         self.queued_time: float = 0.0
         self.scheduled_time: float = 0.0
+        # A coalesced first output may lack the original first-token boundary.
         self.first_token_time: float = 0.0
         self.lastest_token_time: float = 0.0
         self.finish_time: float = 0.0
         self.finish_reason: ResponseType = None
+        self.prefill = None
 
     def __repr__(self):
         return ('RequestStats(\n'
@@ -189,7 +195,7 @@ class RequestStats:
         from lmdeploy.messages import EventType
 
         for event in engine_events:
-            if event.type == EventType.QUEUED:
+            if event.type == EventType.QUEUED and not self.queued_time:
                 self.queued_time = event.timestamp
             elif event.type == EventType.SCHEDULED:
                 if self.scheduled_time == 0.0:  # ignore preemptions
@@ -218,11 +224,20 @@ class RequestStats:
 
     @property
     def decode_time_interval(self) -> float:
-        """Decode interval is from first NEW_TOKEN to last NEW_TOKEN.
+        """Decode phase from the first token to the last token.
 
         Any preemptions during decode are included.
         """
-        return self.finish_time - self.first_token_time
+        return self.lastest_token_time - self.first_token_time
+
+    @property
+    def token_generation_interval(self) -> float | None:
+        """Native first-to-last output interval for a completed request's
+        TPOT."""
+        if (not self.invalid_token_time and self.generation_tokens > 1
+                and 0 < self.first_token_time <= self.lastest_token_time):
+            return self.decode_time_interval
+        return None
 
     @property
     def inference_time_interval(self) -> float:
@@ -230,7 +245,7 @@ class RequestStats:
 
         Any preemptions during prefill or decode are included.
         """
-        return self.finish_time - self.scheduled_time
+        return self.lastest_token_time - self.scheduled_time
 
 
 class IterationStats:
@@ -275,37 +290,62 @@ class IterationStats:
             outputs (EngineOutput): The output from the engine containing information about the current iteration.
             req_stats (RequestStats): The stats of the request, including timestamps and token counts.
         """
-        if outputs.req_metrics is None:
+        metrics = outputs.req_metrics
+        if metrics is None and outputs.status not in (ResponseType.SUCCESS, ResponseType.FINISH):
             # when users visit "/abort_request" endpoint, `req_metrics` might be None
             return
 
+        # The first API read carries the accepted summary once. Keep it
+        # through subsequent outputs, including empty terminal responses.
+        prefill = getattr(outputs.req_metrics, 'prefill', None)
+        if prefill is not None:
+            req_stats.prefill = prefill
         new_generation_tokens = len(outputs.token_ids)
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status
             req_stats.finish_time = self.iteration_timestamp
+        timestamp = metrics.token_timestamp if metrics is not None else 0.0
+        valid_time = math.isfinite(timestamp) and timestamp > 0
         if new_generation_tokens == 0:
-            if outputs.status != ResponseType.SUCCESS and req_stats.first_token_time == 0:
-                # A scoring-only request has no first generated token. Use the
-                # terminal timestamp as the internal prefill/decode boundary:
-                # full inference time is prefill and decode time is zero.
-                req_stats.first_token_time = req_stats.finish_time
-                req_stats.lastest_token_time = req_stats.finish_time
+            if outputs.status != ResponseType.SUCCESS and req_stats.generation_tokens == 0:
+                # Scoring has no decode phase. Prefer native completion when available.
+                completion = timestamp if valid_time else req_stats.finish_time
+                req_stats.first_token_time = req_stats.lastest_token_time = completion
                 self.prompt_tokens = req_stats.prompt_tokens
             return
 
         self.new_generation_tokens = new_generation_tokens
 
-        if req_stats.first_token_time == 0:
-            # the first token is generated in this iteration
-            req_stats.first_token_time = outputs.req_metrics.token_timestamp
+        # Compare engine timestamps at both ends. The API receives each
+        # output later, so mixing the two stages charges delivery on every step.
+        if req_stats.generation_tokens == 0:
+            req_stats.invalid_token_time = not valid_time
+            first = metrics.first_token_timestamp if metrics is not None else 0.0
+            if not first and new_generation_tokens == 1:
+                first = timestamp
+            # A known first boundary still measures prefill if the last batch lost its timing.
+            if math.isfinite(first) and first > 0 and (not valid_time or first <= timestamp):
+                req_stats.first_token_time = first
+                if new_generation_tokens == 1:
+                    timestamp = first
+            elif first:
+                req_stats.invalid_token_time = True
             self.prompt_tokens = req_stats.prompt_tokens
             self.ttft = self._time_since(req_stats.arrival_time)
+        elif valid_time and 0 < req_stats.lastest_token_time <= timestamp:
+            self.itl = timestamp - req_stats.lastest_token_time
+            self.tpot = self.itl / self.new_generation_tokens
         else:
-            self.itl = self._time_since(req_stats.lastest_token_time)
-            self.tpot = self._time_since(req_stats.lastest_token_time) / self.new_generation_tokens
+            req_stats.invalid_token_time = True
 
-        req_stats.lastest_token_time = outputs.req_metrics.token_timestamp
+        req_stats.lastest_token_time = timestamp
         req_stats.generation_tokens += new_generation_tokens
+
+def format_spec_acceptance_rates(accepted: np.ndarray, verified: np.ndarray) -> str:
+    """Leave unverified positions undefined instead of counting rejections."""
+    rates = np.divide(accepted, verified, out=np.full(verified.shape, np.nan), where=verified > 0)
+    return ', '.join(f'{p:.3f}' for p in rates)
+
 
 # modify from vllm
 @dataclass
@@ -317,26 +357,29 @@ class SpeculativeDecodingStats:
     num_draft_tokens: int = 0
     num_accepted_tokens: int = 0
     num_accepted_tokens_per_pos: np.ndarray = None
+    num_draft_tokens_per_pos: np.ndarray = None
 
     def __post_init__(self):
         assert self.num_spec_tokens > 0
         self.num_accepted_tokens_per_pos = np.zeros(self.num_spec_tokens)
+        self.num_draft_tokens_per_pos = np.zeros(self.num_spec_tokens)
 
     def update_from_output(self, outputs: EngineOutput):
         """Update from engine output."""
         spec_info = getattr(outputs.req_metrics, 'spec_info', None)
         if spec_info:
-            self.num_drafts += 1
-            self.num_draft_tokens += spec_info['num_draft_tokens']
-            self.num_accepted_tokens += spec_info['num_accepted_tokens']
-            self.num_accepted_tokens_per_pos[:spec_info['num_accepted_tokens']] += 1
+            self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'],
+                                  spec_info.get('num_verified_tokens'))
 
-    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        """Update with per draft stats."""
+    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int, num_verified_tokens: int | None = None):
+        """Count proposals globally and verified prefixes per position."""
+        if num_verified_tokens is None:
+            num_verified_tokens = num_draft_tokens
+        self.num_drafts += 1
         if num_draft_tokens > 0:
-            self.num_drafts += 1
             self.num_draft_tokens += num_draft_tokens
             self.num_accepted_tokens += num_accepted_tokens
+            self.num_draft_tokens_per_pos[:num_verified_tokens] += 1
             self.num_accepted_tokens_per_pos[:num_accepted_tokens] += 1
 
     def __repr__(self):
@@ -347,10 +390,7 @@ class SpeculativeDecodingStats:
         mean_acceptance_length = 1 + (self.num_accepted_tokens /
                                       self.num_drafts) if self.num_drafts > 0 else float('nan')
 
-        acceptance_rates = self.num_accepted_tokens_per_pos / self.num_drafts if self.num_drafts > 0 else [
-            float('nan')
-        ] * self.num_accepted_tokens
-        rates_str = ', '.join(f'{p:.3f}' for p in acceptance_rates)
+        rates_str = format_spec_acceptance_rates(self.num_accepted_tokens_per_pos, self.num_draft_tokens_per_pos)
 
         return ('SpeculativeDecodingStats('
                 f'num_spec_tokens={self.num_spec_tokens}, '
