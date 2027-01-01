@@ -213,12 +213,19 @@ def _sample_recovered_tokens_kernel(
         target_idx = tl.load(row_map_ptr + req_idx * map_stride_b + pos * map_stride_s)
     target_prob = tl.load(target_probs_ptr + target_idx * vocab_size + vocab_offset,
                           mask=vocab_mask, other=0.0)
+    # Check the inputs before masking or clipping can hide a NaN.
+    tl.device_assert((target_prob >= 0.0) & (target_prob <= 1.0),
+                     'invalid target probability during rejection recovery')
+    # Both the residual and fallback races must keep NaNs from letting a padded lane win.
+    target_prob = tl.maximum(target_prob, 0.0)
     if NO_DRAFT_PROBS:
         draft_token_id = tl.load(draft_token_ids_ptr + token_idx)
         prob = tl.where(vocab_offset == draft_token_id, 0.0, target_prob)
     else:
         draft_prob = tl.load(draft_probs_ptr + token_idx * vocab_size + vocab_offset,
                              mask=vocab_mask, other=0.0)
+        tl.device_assert((draft_prob >= 0.0) & (draft_prob <= 1.0),
+                         'invalid draft probability during rejection recovery')
         prob = tl.maximum(target_prob - draft_prob, 0.0)
 
     uniform = _rejection_uniform(seed, position, vocab_offset, 2, tl.float32)
@@ -264,7 +271,9 @@ def _store_recovered_tokens_kernel(
         # Only in this case draw from p itself instead of returning token 0.
         fallback = tl.load(partial_scores_ptr + base + num_vocab_blocks + blocks,
                            mask=blocks < num_vocab_blocks, other=float('-inf'))
-        block_idx = num_vocab_blocks + tl.argmax(fallback, axis=0)
+        fallback_best, fallback_idx = tl.max(fallback, axis=0, return_indices=True)
+        tl.device_assert(fallback_best > 0.0, 'no positive rejection recovery score')
+        block_idx = num_vocab_blocks + fallback_idx
     token_id = tl.load(partial_tokens_ptr + base + block_idx)
     pos = num_spec_tokens - num_rejected
     tl.store(output_token_ids_ptr + req_idx * (num_spec_tokens + 1) + pos, token_id)
@@ -357,7 +366,12 @@ def sample_recovered_tokens(
     target_probs_precomputed: torch.Tensor | None = None,
     target_row_map: torch.Tensor | None = None,
 ):
-    """Fill the first rejected token after prefix verification."""
+    """Fill the first rejected token after prefix verification.
+
+    Empty residuals fall back to the target. With no usable target mass, recovery may select ID 0.
+
+    Use TRITON_DEBUG=1 in a separate process to check probability ranges and flag empty fallbacks.
+    """
     batch_size, num_spec_tokens = draft_token_ids.shape
     if target_probs_precomputed is not None:
         target_probs = target_probs_precomputed

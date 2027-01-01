@@ -1,3 +1,4 @@
+import os
 from dataclasses import replace
 
 import pytest
@@ -411,6 +412,33 @@ class TestRejectSample:
         assert not torch.equal(sample(rows, seed_delta=1)[0], expected[0])
         assert not torch.equal(sample(rows, offset_delta=1)[0], expected[0])
 
+    @pytest.mark.skipif(os.getenv('TRITON_DEBUG', '0') != '0', reason='invalid inputs trigger device assertions')
+    @pytest.mark.parametrize('has_draft_probs', [False, True])
+    @pytest.mark.parametrize('vocab_size', [64, 1025])
+    def test_recovery_excludes_vocab_padding(self, has_draft_probs, vocab_size):
+        from lmdeploy.pytorch.kernels.cuda.rejection_sampling import sample_recovered_tokens
+
+        # Exercise padding in a short first block and in a final block with one valid lane.
+        probs = torch.zeros(5, 1, vocab_size, device=device)
+        probs[0].fill_(float('nan'))
+        probs[1, 0, :-1] = float('nan')
+        probs[1, 0, -1] = 1.
+        probs[2, 0, 0] = 1.
+        # Row 3 has zero mass. Row 4 has an empty residual but a valid fallback winner.
+        probs[4, 0, 7] = 1.
+        probs[4, 0, -1] = float('nan')
+        drafts = torch.full((5, 1), 7, dtype=torch.long, device=device)
+        draft_probs = torch.nn.functional.one_hot(drafts, vocab_size).float() if has_draft_probs else None
+        rejected = torch.ones(5, dtype=torch.long, device=device)
+        output = torch.full((5, 2), -1, dtype=torch.long, device=device)
+        last = torch.full_like(rejected, -1)
+        sample_recovered_tokens(output, rejected, last, drafts, draft_probs, probs,
+                                torch.arange(5, device=device), torch.zeros_like(last), None)
+        assert torch.equal(output[:, 0], last)
+        assert ((last >= 0) & (last < vocab_size)).all()
+        assert last[1:3].tolist() == [vocab_size - 1, 0]
+        assert last[4].item() == 7
+
     @pytest.mark.parametrize('has_draft_probs', [False, True])
     def test_seeded_cuda_matches_portable_rejection(self, has_draft_probs):
         from lmdeploy.pytorch.backends.cuda.rejection_sampling import CudaRejectionSamplingImpl
@@ -436,13 +464,27 @@ class TestRejectSample:
 
 
 @pytest.mark.parametrize('backend, arch, warp_size', [('cuda', 90, 32), ('hip', 'gfx942', 64)])
+@pytest.mark.parametrize('debug', [False, True])
 @pytest.mark.parametrize('row_map', [None, '*i32', '*i64'])
-def test_recovery_kernel_compiles(backend, arch, warp_size, row_map):
+def test_recovery_kernel_compiles(backend, arch, warp_size, row_map, debug, tmp_path, monkeypatch):
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
 
-    from lmdeploy.pytorch.kernels.cuda.rejection_sampling import _sample_recovered_tokens_kernel
+    from lmdeploy.pytorch.kernels.cuda.rejection_sampling import (
+        _sample_recovered_tokens_kernel,
+        _store_recovered_tokens_kernel,
+    )
+
+    # Keep the IR even when the caller caches only binaries.
+    monkeypatch.setenv('TRITON_CACHE_DIR', str(tmp_path))
+    monkeypatch.setenv('TRITON_STORE_BINARY_ONLY', '0')
+
+    # Check the diagnostics without triggering a device assertion in the test process.
+    def compile_ir(kernel, signature, **constexprs):
+        source = ASTSource(kernel, signature, constexprs=constexprs)
+        target = GPUTarget(backend, arch, warp_size)
+        return triton.compile(source, target=target, options={'debug': debug}).asm['ttir']
 
     signature = dict(
         partial_scores_ptr='*fp32', partial_tokens_ptr='*i64', num_rejected_tokens_ptr='*i64',
@@ -450,11 +492,21 @@ def test_recovery_kernel_compiles(backend, arch, warp_size, row_map):
         row_map_ptr=row_map or 'constexpr', map_stride_b='i32', map_stride_s='i32',
         random_seeds_ptr='*i64', random_offsets_ptr='*i64', is_greedy_ptr='*i1',
         seed_stride='i32', offset_stride='i32', num_spec_tokens='i32', vocab_size='i32', num_vocab_blocks='i32')
-    constants = dict(BLOCK_SIZE=1024, NO_DRAFT_PROBS=row_map is None)
+    constants = dict(BLOCK_SIZE=1024)
     if row_map is None:
         constants['row_map_ptr'] = None
-    source = ASTSource(_sample_recovered_tokens_kernel, signature, constexprs=constants)
-    triton.compile(source, target=GPUTarget(backend, arch, warp_size))
+    for no_draft_probs in (True, False):
+        ir = compile_ir(_sample_recovered_tokens_kernel, signature,
+                        NO_DRAFT_PROBS=no_draft_probs, **constants)
+        assert ('invalid target probability' in ir) == debug
+        assert ('invalid draft probability' in ir) == (debug and not no_draft_probs)
+
+    store_signature = dict(
+        output_token_ids_ptr='*i64', last_token_ids_ptr='*i64', partial_scores_ptr='*fp32',
+        partial_tokens_ptr='*i64', num_rejected_tokens_ptr='*i64', is_greedy_ptr='*i1',
+        num_spec_tokens='i32', num_vocab_blocks='i32')
+    ir = compile_ir(_store_recovered_tokens_kernel, store_signature, BLOCK_SIZE=4)
+    assert ('no positive rejection recovery score' in ir) == debug
 
 
 @pytest.mark.parametrize('backend', ['default', pytest.param('cuda', marks=pytest.mark.skipif(
