@@ -100,6 +100,7 @@ def _sorted_idx_phase1_kernel(
     Counts,
     LocalPos,
     num_routes,
+    num_experts,
     BLOCK_R: tl.constexpr,
 ):
     """Phase 1: sort within CTA, atomic-count per expert, store local position."""
@@ -110,7 +111,8 @@ def _sorted_idx_phase1_kernel(
 
     # Pack (expert_id, local_lane) into one int32 for key-value sort
     expert_ids = tl.load(ExpertIds + route_offsets, mask=route_mask, other=0).to(tl.int32)
-    packed = tl.where(route_mask, expert_ids * BLOCK_R + lane, 0x7FFFFFFF)
+    valid_route = route_mask & (expert_ids >= 0) & (expert_ids < num_experts)
+    packed = tl.where(valid_route, expert_ids * BLOCK_R + lane, 0x7FFFFFFF)
 
     # Sort groups same-expert threads for atomic coalescing
     sorted_packed = tl.sort(packed)
@@ -170,15 +172,17 @@ def _scatter_sorted_idx_kernel(
     ExpStart,
     SortedIdx,
     num_routes,
+    num_experts,
     BLOCK_R: tl.constexpr,
 ):
     """Scatter route indices using global expert starts and local positions."""
     route_offsets = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     route_mask = route_offsets < num_routes
     expert_ids = tl.load(ExpertIds + route_offsets, mask=route_mask, other=0).to(tl.int32)
-    local_pos = tl.load(LocalPos + route_offsets, mask=route_mask, other=0)
-    exp_start = tl.load(ExpStart + expert_ids, mask=route_mask, other=0)
-    tl.store(SortedIdx + exp_start + local_pos, route_offsets, mask=route_mask)
+    valid_route = route_mask & (expert_ids >= 0) & (expert_ids < num_experts)
+    local_pos = tl.load(LocalPos + route_offsets, mask=valid_route, other=0)
+    exp_start = tl.load(ExpStart + expert_ids, mask=valid_route, other=0)
+    tl.store(SortedIdx + exp_start + local_pos, route_offsets, mask=valid_route)
 
 
 @triton.autotune(
@@ -306,6 +310,13 @@ def fused_moe_kernel_launcher(
     M_NP2 = triton.next_power_of_2(num_tokens)
     M_NP2 = max(64, M_NP2)
     E, N, K = B.shape
+    if expert_offset < 0 or exp_start.numel() < expert_offset + E or exp_end.numel() < expert_offset + E:
+        raise ValueError(
+            f'exp_start/exp_end extent ({exp_start.numel()}, {exp_end.numel()}) is smaller than '
+            f'expert_offset + E ({expert_offset} + {E})')
+    sorted_idx = sorted_idx.contiguous()
+    exp_start = exp_start.contiguous()
+    exp_end = exp_end.contiguous()
     tune_hint = min(2, triton.cdiv(M_NP2, 512))
 
     def _grid_fn(META):
@@ -356,6 +367,7 @@ def _scatter_and_fill_block_meta_kernel(
     BlockExpertIds,
     BlockOffsets,
     num_routes,
+    num_experts,
     num_route_blocks,
     local_num_experts,
     expert_offset,
@@ -369,9 +381,10 @@ def _scatter_and_fill_block_meta_kernel(
         route_offsets = pid * BLOCK_R + tl.arange(0, BLOCK_R)
         route_mask = route_offsets < num_routes
         expert_ids = tl.load(ExpertIds + route_offsets, mask=route_mask, other=0).to(tl.int32)
-        local_pos = tl.load(LocalPos + route_offsets, mask=route_mask, other=0)
-        exp_start = tl.load(ExpStart + expert_ids, mask=route_mask, other=0)
-        tl.store(SortedIdx + exp_start + local_pos, route_offsets, mask=route_mask)
+        valid_route = route_mask & (expert_ids >= 0) & (expert_ids < num_experts)
+        local_pos = tl.load(LocalPos + route_offsets, mask=valid_route, other=0)
+        exp_start = tl.load(ExpStart + expert_ids, mask=valid_route, other=0)
+        tl.store(SortedIdx + exp_start + local_pos, route_offsets, mask=valid_route)
 
     if pid < local_num_experts:
         actual_expert = pid + expert_offset
@@ -419,9 +432,10 @@ def _single_cta_route_prepare_kernel(
     expert_ids = tl.load(ExpertIds + route_offsets,
                          mask=route_mask,
                          other=0).to(tl.int32)
+    valid_route = route_mask & (expert_ids >= 0) & (expert_ids < num_experts)
     local_pos = tl.atomic_add(Cursors + expert_ids,
                               1,
-                              mask=route_mask,
+                              mask=valid_route,
                               sem='relaxed',
                               scope='cta')
     tl.debug_barrier()
@@ -437,19 +451,19 @@ def _single_cta_route_prepare_kernel(
         tl.store(BlockEnd + expert_offsets, block_end, mask=expert_mask)
     tl.debug_barrier()
 
-    route_exp_start = tl.load(ExpStart + expert_ids, mask=route_mask, other=0)
+    route_exp_start = tl.load(ExpStart + expert_ids, mask=valid_route, other=0)
     sorted_pos = route_exp_start + local_pos
-    tl.store(SortedIdx + sorted_pos, route_offsets, mask=route_mask)
+    tl.store(SortedIdx + sorted_pos, route_offsets, mask=valid_route)
 
     if BUILD_BLOCKS:
         block_base = tl.where(
             expert_ids == 0,
             0,
             tl.load(BlockEnd + expert_ids - 1,
-                    mask=route_mask & (expert_ids != 0),
+                    mask=valid_route & (expert_ids != 0),
                     other=0),
         )
-        is_block_start = route_mask & (local_pos % BLOCK_SIZE_M == 0)
+        is_block_start = valid_route & (local_pos % BLOCK_SIZE_M == 0)
         block_id = block_base + local_pos // BLOCK_SIZE_M
         tl.store(BlockExpertIds + block_id,
                  expert_ids,
@@ -565,6 +579,20 @@ def fused_moe_compact_kernel_launcher(
     """Launch compact routed-block MoE kernel."""
     E, N, K = B.shape
     max_blocks = block_expert_ids.numel()
+    if E <= 0 or block_end.numel() < E:
+        raise ValueError(f'block_end extent ({block_end.numel()}) is smaller than num_local_experts ({E})')
+    if expert_offset < 0 or exp_end.numel() < expert_offset + E:
+        raise ValueError(
+            f'exp_end extent ({exp_end.numel()}) is smaller than expert_offset + num_local_experts '
+            f'({expert_offset} + {E})')
+    if block_offsets.numel() < max_blocks:
+        raise ValueError(
+            f'block_offsets extent ({block_offsets.numel()}) is smaller than block_expert_ids ({max_blocks})')
+    sorted_idx = sorted_idx.contiguous()
+    exp_end = exp_end.contiguous()
+    block_end = block_end.contiguous()
+    block_expert_ids = block_expert_ids.contiguous()
+    block_offsets = block_offsets.contiguous()
 
     A = A.flatten(0, -2)
     C = C.flatten(0, -2)
@@ -605,28 +633,62 @@ def fused_moe_compact_kernel_launcher(
     )
 
 
+def _validate_and_flatten_topk_ids(topk_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Validate 2D routing IDs and return a contiguous 1D view or copy."""
+    if topk_ids.dim() != 2:
+        raise ValueError(f'topk_ids must be a 2D tensor, but got dim={topk_ids.dim()}')
+    if torch.is_floating_point(topk_ids) or torch.is_complex(topk_ids) or topk_ids.dtype == torch.bool:
+        raise ValueError(f'topk_ids must have an integer dtype, but got {topk_ids.dtype}')
+    if num_experts <= 0:
+        raise ValueError(f'num_experts must be positive, but got {num_experts}')
+    if topk_ids.size(1) > num_experts:
+        raise ValueError(
+            f'topk_ids.size(1) must be <= num_experts, but got topk={topk_ids.size(1)} '
+            f'and num_experts={num_experts}')
+    # Tensor.flatten() preserves non-unit strides on strided (M, 1), (1, K), or
+    # expanded views, whereas the route-preparation kernels use flat-offset loads.
+    return topk_ids.reshape(-1).contiguous()
+
+
+def _validate_block_meta_extents(num_experts: int,
+                                 local_num_experts: int,
+                                 expert_offset: int,
+                                 block_m: int):
+    """Validate local expert range and block tile size before kernel launch."""
+    if local_num_experts <= 0:
+        raise ValueError(f'local_num_experts must be positive, but got {local_num_experts}')
+    if expert_offset < 0 or expert_offset + local_num_experts > num_experts:
+        raise ValueError(
+            f'Invalid local expert range [{expert_offset}, {expert_offset + local_num_experts}) '
+            f'for num_experts={num_experts}')
+    if block_m <= 0:
+        raise ValueError(f'block_m must be positive, but got {block_m}')
+
+
 def _launch_parallel_route_rank(expert_ids: torch.Tensor, num_experts: int):
     """Count and rank routes independently across parallel CTAs."""
+    if not expert_ids.is_contiguous():
+        expert_ids = expert_ids.contiguous()
     num_routes = expert_ids.numel()
     block_r = triton.next_power_of_2(min(num_experts, 256))
     grid = (triton.cdiv(num_routes, block_r), )
     counts = torch.zeros(num_experts, dtype=torch.int32, device=expert_ids.device)
     local_pos = torch.empty(num_routes, dtype=torch.int32, device=expert_ids.device)
-    _sorted_idx_phase1_kernel[grid](expert_ids, counts, local_pos, num_routes, BLOCK_R=block_r)
+    _sorted_idx_phase1_kernel[grid](expert_ids, counts, local_pos, num_routes, num_experts, BLOCK_R=block_r)
     return counts, local_pos, block_r, grid
 
 
 def _get_sorted_idx_triton(topk_ids: torch.Tensor, num_experts: int):
     """Build sorted route indices with four CUDA graph nodes."""
-    if topk_ids.dim() != 2:
-        raise ValueError(f'topk_ids must be a 2D tensor, but got dim={topk_ids.dim()}')
-    if topk_ids.size(1) > num_experts:
-        raise ValueError(
-            f'topk_ids.size(1) must be <= num_experts, but got topk={topk_ids.size(1)} '
-            f'and num_experts={num_experts}')
-
-    expert_ids = topk_ids.flatten()
+    expert_ids = _validate_and_flatten_topk_ids(topk_ids, num_experts)
     num_routes = expert_ids.numel()
+    if num_routes == 0:
+        device = expert_ids.device
+        return (
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+        )
     counts, local_pos, block_r, grid = _launch_parallel_route_rank(expert_ids, num_experts)
 
     exp_start = torch.empty(num_experts, dtype=torch.int32, device=expert_ids.device)
@@ -646,13 +708,14 @@ def _get_sorted_idx_triton(topk_ids: torch.Tensor, num_experts: int):
         num_warps=8,
     )
 
-    sorted_idx = torch.empty(num_routes, dtype=torch.int32, device=expert_ids.device)
+    sorted_idx = torch.zeros(num_routes, dtype=torch.int32, device=expert_ids.device)
     _scatter_sorted_idx_kernel[grid](
         expert_ids,
         local_pos,
         exp_start,
         sorted_idx,
         num_routes,
+        num_experts,
         BLOCK_R=block_r,
     )
 
@@ -666,15 +729,20 @@ def _get_sorted_idx_blocks_parallel(topk_ids: torch.Tensor,
                                     block_m: int):
     """Build sorted route indices and compact block metadata in four graph
     nodes."""
-    if topk_ids.dim() != 2:
-        raise ValueError(f'topk_ids must be a 2D tensor, but got dim={topk_ids.dim()}')
-    if topk_ids.size(1) > num_experts:
-        raise ValueError(
-            f'topk_ids.size(1) must be <= num_experts, but got topk={topk_ids.size(1)} '
-            f'and num_experts={num_experts}')
-
-    expert_ids = topk_ids.flatten()
+    expert_ids = _validate_and_flatten_topk_ids(topk_ids, num_experts)
+    _validate_block_meta_extents(num_experts, local_num_experts, expert_offset, block_m)
     num_routes = expert_ids.numel()
+    max_blocks = triton.cdiv(num_routes, block_m) + local_num_experts
+    if num_routes == 0:
+        device = expert_ids.device
+        return (
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(local_num_experts, dtype=torch.int32, device=device),
+            torch.empty(max_blocks, dtype=torch.int32, device=device),
+            torch.empty(max_blocks, dtype=torch.int32, device=device),
+        )
     counts, local_pos, block_r, route_grid = _launch_parallel_route_rank(expert_ids, num_experts)
 
     exp_start = torch.empty(num_experts, dtype=torch.int32, device=expert_ids.device)
@@ -695,8 +763,7 @@ def _get_sorted_idx_blocks_parallel(topk_ids: torch.Tensor,
         num_warps=8,
     )
 
-    max_blocks = triton.cdiv(num_routes, block_m) + local_num_experts
-    sorted_idx = torch.empty(num_routes, dtype=torch.int32, device=expert_ids.device)
+    sorted_idx = torch.zeros(num_routes, dtype=torch.int32, device=expert_ids.device)
     block_expert_ids = torch.empty(max_blocks, dtype=torch.int32, device=expert_ids.device)
     block_offsets = torch.empty(max_blocks, dtype=torch.int32, device=expert_ids.device)
     block_b = triton.next_power_of_2(max(1, triton.cdiv(num_routes, block_m)))
@@ -712,6 +779,7 @@ def _get_sorted_idx_blocks_parallel(topk_ids: torch.Tensor,
         block_expert_ids,
         block_offsets,
         num_routes,
+        num_experts,
         num_route_blocks,
         local_num_experts,
         expert_offset,
@@ -750,23 +818,22 @@ def _supports_single_cta_route_prepare(topk_ids: torch.Tensor):
 def _get_sorted_idx_single_cta(topk_ids: torch.Tensor,
                                num_experts: int):
     """Build bounded-route sorted-index metadata in one CTA."""
-    if topk_ids.dim() != 2:
-        raise ValueError(f'topk_ids must be a 2D tensor, but got dim={topk_ids.dim()}')
-    if topk_ids.size(1) > num_experts:
-        raise ValueError(
-            f'topk_ids.size(1) must be <= num_experts, but got topk={topk_ids.size(1)} '
-            f'and num_experts={num_experts}')
     if num_experts > 2048:
         raise ValueError(f'single-CTA metadata supports at most 2048 experts, got {num_experts}')
-
-    flatten_topk_ids = topk_ids.flatten()
+    flatten_topk_ids = _validate_and_flatten_topk_ids(topk_ids, num_experts)
     num_routes = flatten_topk_ids.numel()
+    device = topk_ids.device
+    if num_routes == 0:
+        return (
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+        )
     block_e = triton.next_power_of_2(num_experts)
     block_r = max(256, triton.next_power_of_2(num_routes))
     num_warps = _single_cta_route_prepare_num_warps(block_r)
-    device = topk_ids.device
     cursors = torch.empty(num_experts, dtype=torch.int32, device=device)
-    sorted_idx = torch.empty(num_routes, dtype=torch.int32, device=device)
+    sorted_idx = torch.zeros(num_routes, dtype=torch.int32, device=device)
     exp_start = torch.empty(num_experts, dtype=torch.int32, device=device)
     exp_end = torch.empty(num_experts, dtype=torch.int32, device=device)
     _single_cta_route_prepare_kernel[(1, )](
@@ -794,24 +861,27 @@ def _get_sorted_idx_blocks_single_cta(topk_ids: torch.Tensor,
                                       block_m: int):
     """Build bounded-route sorted-index and compact-block metadata in one
     CTA."""
-    if topk_ids.dim() != 2:
-        raise ValueError(f'topk_ids must be a 2D tensor, but got dim={topk_ids.dim()}')
-    if topk_ids.size(1) > num_experts:
-        raise ValueError(
-            f'topk_ids.size(1) must be <= num_experts, but got topk={topk_ids.size(1)} '
-            f'and num_experts={num_experts}')
     if num_experts > 2048:
         raise ValueError(f'single-CTA metadata supports at most 2048 experts, got {num_experts}')
-
-    flatten_topk_ids = topk_ids.flatten()
+    flatten_topk_ids = _validate_and_flatten_topk_ids(topk_ids, num_experts)
+    _validate_block_meta_extents(num_experts, num_experts, 0, block_m)
     num_routes = flatten_topk_ids.numel()
+    device = topk_ids.device
+    if num_routes == 0:
+        return (
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.zeros(num_experts, dtype=torch.int32, device=device),
+            torch.empty(0, dtype=torch.int32, device=device),
+            torch.empty(0, dtype=torch.int32, device=device),
+        )
     block_e = triton.next_power_of_2(num_experts)
     block_r = max(256, triton.next_power_of_2(num_routes))
     num_warps = _single_cta_route_prepare_num_warps(block_r)
     max_blocks = min(num_routes, triton.cdiv(num_routes, block_m) + num_experts)
-    device = topk_ids.device
     cursors = torch.empty(num_experts, dtype=torch.int32, device=device)
-    sorted_idx = torch.empty(num_routes, dtype=torch.int32, device=device)
+    sorted_idx = torch.zeros(num_routes, dtype=torch.int32, device=device)
     exp_start = torch.empty(num_experts, dtype=torch.int32, device=device)
     exp_end = torch.empty(num_experts, dtype=torch.int32, device=device)
     block_end = torch.empty(num_experts, dtype=torch.int32, device=device)
