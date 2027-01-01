@@ -414,11 +414,11 @@ class TestRejectSample:
 
     @pytest.mark.skipif(os.getenv('TRITON_DEBUG', '0') != '0', reason='invalid inputs trigger device assertions')
     @pytest.mark.parametrize('has_draft_probs', [False, True])
-    def test_recovery_excludes_vocab_padding(self, has_draft_probs):
+    @pytest.mark.parametrize('vocab_size', [64, 1025])
+    def test_recovery_excludes_vocab_padding(self, has_draft_probs, vocab_size):
         from lmdeploy.pytorch.kernels.cuda.rejection_sampling import sample_recovered_tokens
 
-        # A single valid lane in the last block exposes NaN comparisons with padding.
-        vocab_size = 1025
+        # Exercise padding in a short first block and in a final block with one valid lane.
         probs = torch.zeros(5, 1, vocab_size, device=device)
         probs[0].fill_(float('nan'))
         probs[1, 0, :-1] = float('nan')

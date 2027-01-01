@@ -368,9 +368,9 @@ def sample_recovered_tokens(
 ):
     """Fill the first rejected token after prefix verification.
 
-    If the residual is empty, recovery falls back to the target distribution. A target with no usable mass can
-    silently select token ID 0. Run with TRITON_DEBUG=1 in a separate process to check probability ranges and
-    detect an empty fallback at the first rejection of each non-greedy row.
+    Empty residuals fall back to the target. With no usable target mass, recovery may select ID 0.
+
+    Use TRITON_DEBUG=1 in a separate process to check probability ranges and flag empty fallbacks.
     """
     batch_size, num_spec_tokens = draft_token_ids.shape
     if target_probs_precomputed is not None:
