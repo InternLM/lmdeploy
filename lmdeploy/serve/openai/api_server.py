@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from lmdeploy._logging import configure_uvicorn_logging
 from lmdeploy.archs import get_model_arch, get_task
@@ -189,16 +189,91 @@ async def validation_exception_handler(request: Request,
     return protocol_error_response(request.url.path, error)
 
 
-class ConcurrencyLimitMiddleware(BaseHTTPMiddleware):
+class ConcurrencyLimitMiddleware:
+    """Pure ASGI middleware that bounds concurrent HTTP inference requests
+    while leaving lifecycle, weight-sync, health, metrics, and control routes
+    outside the inference semaphore."""
 
-    def __init__(self, app: FastAPI, max_concurrent_requests: int):
-        super().__init__(app)
-        self.semaphore = asyncio.Semaphore(max_concurrent_requests)
+    DEFAULT_LIMITED_ROUTES = frozenset({
+        ('POST', '/v1/chat/completions'),
+        ('POST', '/v1/completions'),
+        ('POST', '/v1/responses'),
+        ('POST', '/v1/messages'),
+        ('POST', '/v1/decisions'),
+        ('POST', '/v1/systemone'),
+        ('POST', '/generate'),
+        ('POST', '/pooling'),
+        ('POST', '/get_ppl'),
+    })
 
-    async def dispatch(self, request: Request, call_next):
-        async with self.semaphore:
-            response = await call_next(request)
-            return response
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_concurrent_requests: int,
+        limited_routes: frozenset[tuple[str, str]] | None = None,
+        is_sleeping=None,
+        get_cancel_epoch=None,
+    ):
+        self.app = app
+        self.max_concurrent_requests = max_concurrent_requests
+        self.limited_routes = (
+            limited_routes if limited_routes is not None else type(self).DEFAULT_LIMITED_ROUTES
+        )
+        self.is_sleeping = is_sleeping
+        self.get_cancel_epoch = get_cancel_epoch
+        self._semaphore: asyncio.Semaphore | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._loop is not loop:
+            self._semaphore = asyncio.Semaphore(self.max_concurrent_requests)
+            self._loop = loop
+        return self._semaphore
+
+    @staticmethod
+    def _normalize_path(scope: Scope) -> str:
+        root = scope.get('root_path', '').rstrip('/')
+        path = scope.get('path', '')
+        if root and (path == root or path.startswith(root + '/')):
+            path = path[len(root):]
+        return path.rstrip('/') or '/'
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http' or scope.get('method') == 'OPTIONS':
+            await self.app(scope, receive, send)
+            return
+        path = self._normalize_path(scope)
+        key = (scope.get('method', ''), path)
+        if key not in self.limited_routes:
+            await self.app(scope, receive, send)
+            return
+        entered_epoch = self.get_cancel_epoch() if self.get_cancel_epoch is not None else None
+        async with self._get_semaphore():
+            if self.is_sleeping is not None and self.is_sleeping():
+                response = protocol_error_response(
+                    path,
+                    RequestError(
+                        ErrorCode.ENGINE_UNAVAILABLE,
+                        'Engine is sleeping; call POST /wakeup before inference '
+                        '(e.g. tags=weights&tags=kv_cache).',
+                    ),
+                )
+                await response(scope, receive, send)
+                return
+            if self.get_cancel_epoch is not None:
+                current_epoch = self.get_cancel_epoch()
+                if entered_epoch is not None and current_epoch != entered_epoch:
+                    response = protocol_error_response(
+                        path,
+                        RequestError(
+                            ErrorCode.REQUEST_CANCELLED,
+                            'Request was cancelled while waiting for a server slot.',
+                        ),
+                    )
+                    await response(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
 
 
 _DEEPSEEK_PARSERS = {'DeepseekV41ForCausalLM': 'deepseek-v41', 'DeepseekV4ForCausalLM': 'deepseek-v4'}
@@ -521,6 +596,23 @@ def serve(model_path: str,
                               validation_exception_handler)
     mount_metrics(app, backend_config is not None and backend_config.enable_metrics)
 
+    def is_engine_sleeping() -> bool:
+        eng = server_context.async_engine
+        return eng is not None and eng.is_sleeping and getattr(eng, '_sleep_mode', None) != 'suspend'
+
+    def get_cancel_epoch() -> int | None:
+        eng = server_context.async_engine
+        return getattr(eng, 'epoch', None) if eng is not None else None
+
+    # Bound concurrent inference requests innermost so CORS, auth, task, and
+    # sleeping guards run before waiting on the inference semaphore, while
+    # rechecking sleep/cancellation epoch upon slot admission.
+    if max_concurrent_requests is not None:
+        app.add_middleware(ConcurrencyLimitMiddleware,
+                           max_concurrent_requests=max_concurrent_requests,
+                           is_sleeping=is_engine_sleeping,
+                           get_cancel_epoch=get_cancel_epoch)
+
     if allow_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -537,17 +629,8 @@ def serve(model_path: str,
     if api_keys is not None and (tokens := [key for key in api_keys if key]):
         app.add_middleware(AuthenticationMiddleware, tokens=tokens)
 
-    def is_engine_sleeping() -> bool:
-        eng = server_context.async_engine
-        return eng is not None and eng.is_sleeping
-
     app.add_middleware(EngineSleepingMiddleware,
                        is_sleeping=is_engine_sleeping)
-
-    # set the maximum number of concurrent requests
-    if max_concurrent_requests is not None:
-        app.add_middleware(ConcurrencyLimitMiddleware,
-                           max_concurrent_requests=max_concurrent_requests)
 
     if proxy_url is not None:
         server_context.proxy_url = proxy_url

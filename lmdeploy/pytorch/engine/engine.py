@@ -87,7 +87,7 @@ def response_reqs(req_manager: RequestManager,
                   data: Any = None,
                   err_msg: str = ''):
     """response."""
-    if resp.type == ResponseType.FINISH:
+    if resp.type in (ResponseType.FINISH, ResponseType.SUSPENDED):
         return
     resp.type = resp_type
     resp.data = data
@@ -975,10 +975,10 @@ class Engine(EngineBase):
         return await self._run_weights_update(
             self.executor.destroy_weights_update_group, request, resume_if_clean=True)
 
-    def _block_new_inputs(self):
+    def _block_new_inputs(self, suspend: bool = False):
         """Block new inference work from engine instances."""
         logger.info('PyTorch engine is blocking new inference requests.')
-        self.req_manager.block_request_types(_INPUT_REQUEST_TYPES)
+        self.req_manager.block_request_types(_INPUT_REQUEST_TYPES, suspend=suspend)
 
     def _unblock_new_inputs(self):
         """Allow inference work from engine instances."""
@@ -987,41 +987,69 @@ class Engine(EngineBase):
 
     def _cancel_and_end_all_sessions(self):
         """Cancel active responses and remove all scheduler sessions."""
-        num_cancelled = 0
-        sessions = self.scheduler.get_sessions()
+        self._end_all_sessions(suspend=False)
+
+    def _end_all_sessions(self, suspend: bool = False):
+        """End all scheduler sessions, cancelling or suspending active
+        responses."""
+        count = 0
+        sessions = list(self.scheduler.get_sessions())
         session_ids = [session.session_id for session in sessions]
         for session in sessions:
             for seq in list(session.sequences.values()):
                 resp: Response = getattr(seq, 'resp', None)
                 if resp is None or resp.is_done:
                     continue
-                self.req_manager.reject_request(resp, reason='engine sleep')
-                num_cancelled += 1
+                if suspend:
+                    if resp.type in (ResponseType.FINISH, ResponseType.CANCEL):
+                        continue
+                    self.req_manager.suspend_request(resp)
+                else:
+                    self.req_manager.reject_request(resp, reason='engine sleep')
+                count += 1
 
         # Sleep releases KV cache, so every existing scheduler session becomes
         # invalid even when the original request asked to preserve cache.
         for session_id in session_ids:
             self.end_session(session_id)
-        logger.info('PyTorch engine sleep cleanup cancelled %s active responses and ended %s sessions.',
-                    num_cancelled, len(session_ids))
+        action = 'suspended' if suspend else 'cancelled'
+        logger.info('PyTorch engine sleep cleanup %s %s active responses and ended %s sessions.',
+                    action, count, len(session_ids))
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
+    async def get_sleep_error(self, level: int = 1, mode: str = 'cancel') -> str | None:
         """Return an unsupported sleep reason without changing engine state."""
         if level != 1 and self._is_dflash2():
             return 'DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.'
+        if mode == 'suspend' and not getattr(self.executor, 'supports_suspend_sleep', True):
+            return 'Sleep mode="suspend" is not supported by the deprecated MP executor; use RayExecutor.'
         return None
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
         """Check whether the executor can reuse the requested Store version."""
         return await self.executor.can_reuse_weight_version(weight_version)
 
-    async def sleep(self, level: int = 1, weight_version: str | None = None):
-        """Sleep."""
+    async def discard_routed_experts_keys(self, keys: list[str]) -> None:
+        """Release routed-expert registrations that were never delivered."""
+        from .engine_instance import EngineInstance
+        await EngineInstance.discard_routed_experts_keys(list(keys))
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None, mode: str = 'cancel'):
+        """Sleep.
+
+        ``mode='suspend'`` preserves active request frames as SUSPENDED
+        responses so the frontend can continue them after wakeup.
+        """
         async with self._get_weights_update_lock():
-            if error := await self.get_sleep_error(level):
+            if mode not in ('cancel', 'suspend'):
+                raise ValueError(f'Unsupported sleep mode: {mode!r}')
+            if mode == 'suspend' and weight_version is not None:
+                raise ValueError('Sleep mode="suspend" does not accept a committed weight_version')
+            error_kwargs = {'mode': mode} if mode != 'cancel' else {}
+            if error := await self.get_sleep_error(level, **error_kwargs):
                 raise ValueError(error)
-            logger.info('PyTorch engine sleep requested: level=%s.', level)
+            logger.info('PyTorch engine sleep requested: level=%s mode=%s.', level, mode)
             previous_tags = self._sleeping_tags.copy()
+            previous_reject_type = self.req_manager._blocked_reject_type
             newly_blocked = {kind for kind in _INPUT_REQUEST_TYPES if not self.req_manager.is_request_blocked(kind)}
             # log sleep tags so we can resume at the right condition in wakeup.
             if weight_version is not None:
@@ -1031,19 +1059,30 @@ class Engine(EngineBase):
                     raise ValueError('Expected weight version is not committed on every worker')
             self._sleeping_tags = _SLEEPING_TAGS.copy()
             # block ADD_MESSAGE and ADD_SESSION
-            self._block_new_inputs()
+            self._block_new_inputs(suspend=(mode == 'suspend'))
             try:
                 if self._engine_loop is not None:
                     await self._engine_loop.drain_for_sleep()
                     logger.info('PyTorch engine loop drained for sleep.')
-                # cancel all remain sessions
-                self._cancel_and_end_all_sessions()
+                if mode == 'suspend':
+                    queue = getattr(getattr(self, '_engine_loop', None), 'resp_queue', None)
+                    if queue is not None:
+                        for _ in range(16):
+                            if queue.empty():
+                                break
+                            await asyncio.sleep(0)
+                        if not queue.empty():
+                            raise RuntimeError('Engine resp_queue did not drain before suspend')
+                    self._end_all_sessions(suspend=True)
+                else:
+                    self._cancel_and_end_all_sessions()
                 self.scheduler.pd_coordinator.require_drained()
             except BaseException:
                 # Workers are still awake. A rejected drain must not leave an awake
                 # engine permanently paused; existing PD holds remain authoritative.
                 self._sleeping_tags = previous_tags
                 self.req_manager.unblock_request_types(newly_blocked)
+                self.req_manager._blocked_reject_type = previous_reject_type
                 if (self._engine_loop is not None and not previous_tags
                         and getattr(self, '_live_update_blocked', None) is None):
                     self._engine_loop.resume_from_sleep()
@@ -1059,7 +1098,8 @@ class Engine(EngineBase):
             self.engine_conn.reset()
             if self._engine_loop is not None:
                 self._engine_loop.reset_runtime_state()
-            logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
+            logger.info('PyTorch engine entered sleep: level=%s, mode=%s, sleeping_tags=%s.',
+                        level, mode, sorted(self._sleeping_tags))
 
     def _refresh_hot_swa_capacity(self):
         """Ray recomputes the worker RAM budget while rebuilding the KV
@@ -1141,7 +1181,7 @@ class Engine(EngineBase):
                     try:
                         if needs_drain:
                             self._block_new_inputs()
-                            self._cancel_and_end_all_sessions()
+                            self._end_all_sessions(suspend=False)
                             if engine_loop is not None and self.scheduler.pd_coordinator.has_pending():
                                 await engine_loop.drain_pd_transfers()
                             self.scheduler.pd_coordinator.require_drained()

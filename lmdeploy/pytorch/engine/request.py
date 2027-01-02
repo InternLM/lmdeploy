@@ -199,6 +199,9 @@ class RequestManager:
         # Sleep uses this admission gate to reject new inference work while
         # still allowing cleanup requests such as STOP_SESSION/END_SESSION.
         self._blocked_request_types: set[RequestType] = set()
+        # Terminal type applied to blocked ADD_MESSAGE requests: SUSPENDED parks
+        # suspended frames, CANCEL closes ordinary sleep/rejection.
+        self._blocked_reject_type: ResponseType = ResponseType.CANCEL
 
     async def prepare_send(self):
         if self._condition is None:
@@ -304,11 +307,12 @@ class RequestManager:
         self.senders[sender_id] = new_sender
         return new_sender
 
-    def block_request_types(self, req_types: set[RequestType] | list[RequestType]):
+    def block_request_types(self, req_types: set[RequestType] | list[RequestType], suspend: bool = False):
         """Block request types from entering the engine."""
         req_types = set(req_types)
         newly_blocked = req_types - self._blocked_request_types
         self._blocked_request_types.update(req_types)
+        self._blocked_reject_type = ResponseType.SUSPENDED if suspend else ResponseType.CANCEL
         if newly_blocked:
             names = ', '.join(sorted(req_type.name for req_type in newly_blocked))
             logger.info(f'Blocking engine request types: {names}')
@@ -318,6 +322,8 @@ class RequestManager:
         req_types = set(req_types)
         newly_unblocked = req_types & self._blocked_request_types
         self._blocked_request_types.difference_update(req_types)
+        if newly_unblocked & {RequestType.ADD_SESSION, RequestType.ADD_MESSAGE}:
+            self._blocked_reject_type = ResponseType.CANCEL
         if newly_unblocked:
             names = ', '.join(sorted(req_type.name for req_type in newly_unblocked))
             logger.info(f'Unblocking engine request types: {names}')
@@ -326,8 +332,21 @@ class RequestManager:
         """Check whether a request type is blocked."""
         return req_type in self._blocked_request_types
 
+    def suspend_request(self, resp: Response):
+        """Terminate the active segment while preserving its collected data."""
+        if resp.is_done or resp.type in (ResponseType.FINISH, ResponseType.CANCEL, ResponseType.SUSPENDED):
+            return
+        resp.type = ResponseType.SUSPENDED
+        resp.is_done = True
+        self.response(resp)
+
     def reject_request(self, resp: Response, req_type: RequestType | None = None, reason: str = ''):
         """Reject request and wake sender."""
+        if self._blocked_reject_type == ResponseType.SUSPENDED and req_type == RequestType.ADD_MESSAGE:
+            reason = reason or 'request rejected'
+            logger.debug(f'Reject {req_type.name} request from sender {resp.sender_id}: {reason}')
+            self.suspend_request(resp)
+            return
         if req_type is not None:
             reason = reason or 'request rejected'
             logger.debug(f'Reject {req_type.name} request from sender {resp.sender_id}: {reason}')

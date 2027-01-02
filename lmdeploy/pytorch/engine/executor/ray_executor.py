@@ -34,6 +34,11 @@ _DEFAULT_WORKER_RELEASE_TIMEOUT = 5.0
 _KV_CONNECTOR_WORKER_RELEASE_TIMEOUT = 45.0
 
 
+def _silence_unretrieved_exception(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
 def _get_master_addr():
     """Get master addr."""
     addr = _envs.dist_master_addr
@@ -506,9 +511,21 @@ class RayExecutor(ExecutorBase):
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if getattr(self, '_prev_out', None) is not None:
-            await asyncio.gather(*self._prev_out, return_exceptions=True)
-            self._prev_out = None
-            self._prev_inputs = None
+            try:
+                for exc in await asyncio.gather(*self._prev_out, return_exceptions=True):
+                    if isinstance(exc, Exception):
+                        logger.warning(f'Drain previous forward before sleep failed: {exc}')
+                    elif isinstance(exc, BaseException):
+                        raise exc
+            finally:
+                # free ray.put inputs
+                try:
+                    if getattr(self, '_prev_inputs', None) is not None:
+                        ray.internal.free(self._prev_inputs, local_only=False)
+                except Exception as e:
+                    logger.warning(f'Free input ref failed: {e}')
+                self._prev_out = None
+                self._prev_inputs = None
         args = (level, ) if weight_version is None else (level, weight_version)
         await self.collective_rpc_async('sleep', args)
         # Workers drain their queues while sleeping, so their driver-side step
@@ -705,10 +722,14 @@ class RayExecutor(ExecutorBase):
                 and cache_inputs is not None
                 and (cache_inputs.hot_swa_commit_plan or cache_inputs.hot_swa_flush_plan
                      or cache_inputs.hot_swa_restore_plan)):
-            # Keep the normal one-batch overlap. The driver also joins this
-            # receipt when consuming the last output with no next dispatch.
-            receipt = asyncio.gather(*self._prev_out)
-            self._prev_out = [receipt]
+            # Keep the normal one-batch overlap while retaining per-rank futures
+            # so sleep() drains every worker before freeing inputs.
+            rank_futures = [asyncio.ensure_future(ref) for ref in self._prev_out]
+            for fut in rank_futures:
+                fut.add_done_callback(_silence_unretrieved_exception)
+            self._prev_out = rank_futures
+            receipt = asyncio.gather(*rank_futures)
+            receipt.add_done_callback(_silence_unretrieved_exception)
             return receipt
 
     async def get_output_async(self):

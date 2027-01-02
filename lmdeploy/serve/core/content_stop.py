@@ -15,6 +15,7 @@ class BufferedEngineStream:
     def __init__(self, source: AsyncIterator[EngineOutput]):
         self.source = aiter(source)
         self.buffer: deque[EngineOutput] = deque()
+        self.hit_suspended = False
 
     def __aiter__(self):
         return self
@@ -24,12 +25,25 @@ class BufferedEngineStream:
             return self.buffer.popleft()
         return await anext(self.source)
 
+    async def resolve(
+        self,
+        resolve_separator: Callable[[AsyncIterator[int | None]], Awaitable[None]],
+        batch: EngineOutput,
+        offset: int,
+        stop_ids: list[int],
+    ) -> bool:
+        """Resolve separator lookahead and report whether SUSPENDED was hit."""
+        self.hit_suspended = False
+        await resolve_separator(self.following_ids(batch, offset, stop_ids))
+        return self.hit_suspended
+
     async def following_ids(self, batch: EngineOutput, offset: int, stop_ids: list[int]) -> AsyncIterator[int | None]:
         """Yield visible IDs after offset, preserving batch boundaries for
         normal consumption."""
+        self.hit_suspended = False
         buffered = iter(tuple(self.buffer))
         while True:
-            if batch.status not in (ResponseType.SUCCESS, ResponseType.FINISH):
+            if batch.status not in (ResponseType.SUCCESS, ResponseType.FINISH, ResponseType.SUSPENDED):
                 yield None  # Leave an aborted or failed stream to normal processing.
                 return
             native_stop = bool(batch.token_ids and batch.token_ids[-1] in stop_ids)
@@ -37,6 +51,10 @@ class BufferedEngineStream:
             for index in range(offset, end):
                 yield batch.token_ids[index]
             if native_stop or batch.status == ResponseType.FINISH:
+                return
+            if batch.status == ResponseType.SUSPENDED:
+                self.hit_suspended = True
+                yield None
                 return
             batch = next(buffered, None)
             if batch is None:

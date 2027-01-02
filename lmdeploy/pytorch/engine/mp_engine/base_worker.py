@@ -220,20 +220,23 @@ class EngineWorkerBase:
         """
         return self.engine.p2p_drop_connect(drop_conn_request)
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
+    async def get_sleep_error(self, level: int = 1, mode: str = 'cancel') -> str | None:
         """Forward the side-effect-free sleep capability query."""
-        return await self.engine.get_sleep_error(level)
+        kwargs = {'mode': mode} if mode != 'cancel' else {}
+        return await self.engine.get_sleep_error(level, **kwargs)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
         """Check whether this engine can reuse the requested Store version."""
         return await self.engine.can_reuse_weight_version(weight_version)
 
-    async def sleep(self, level: int = 1, weight_version: str | None = None):
+    async def sleep(self, level: int = 1, weight_version: str | None = None, mode: str = 'cancel'):
         """sleep."""
-        if weight_version is None:
-            await self.engine.sleep(level)
-        else:
-            await self.engine.sleep(level, weight_version=weight_version)
+        kwargs = {}
+        if weight_version is not None:
+            kwargs['weight_version'] = weight_version
+        if mode != 'cancel':
+            kwargs['mode'] = mode
+        await self.engine.sleep(level, **kwargs)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -275,6 +278,10 @@ class EngineWorkerBase:
     async def trim_routed_experts(self, key: str, num_rows: int) -> str:
         from ..engine_instance import EngineInstance
         return await EngineInstance.trim_routed_experts(key, num_rows)
+
+    async def discard_routed_experts_keys(self, keys: list[str]) -> None:
+        from ..engine_instance import EngineInstance
+        await EngineInstance.discard_routed_experts_keys(keys)
 
     async def instance_async_end(self, session_id: int):
         """End the given session."""
