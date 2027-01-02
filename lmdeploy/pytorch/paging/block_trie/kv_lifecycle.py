@@ -34,6 +34,21 @@ class KVBlockLifecycle:
         self.state_checkpoints = state_checkpoints
         self.hot_swa = hot_swa
         self.leaves: set[Node] = set()
+        self._evict_heap: list[tuple[float, int, Node]] = []
+        self._in_heap: set[Node] = set()
+
+    def clear(self):
+        """Clear all leaf tracking and cached eviction heap state."""
+        self.leaves.clear()
+        self._evict_heap.clear()
+        self._in_heap.clear()
+
+    def _push_leaf(self, node: Node):
+        if node in self._in_heap:
+            return
+        access_time = float(self.allocator.get_access_time(node.block_id))
+        heapq.heappush(self._evict_heap, (access_time, id(node), node))
+        self._in_heap.add(node)
 
     def begin_path_extension(self, node: Node):
         """Remove a leaf that is about to gain a child."""
@@ -53,6 +68,7 @@ class KVBlockLifecycle:
         """
         if node.parent is not None and len(node.children) == 0:
             self.leaves.add(node)
+            self._push_leaf(node)
         if len(ref_blocks) > 0:
             self.allocator.add_ref_count(np.array(ref_blocks), 1)
         if len(free_blocks) > 0:
@@ -72,18 +88,23 @@ class KVBlockLifecycle:
         return self.state_checkpoints.is_pinned(node) or bool(self.hot_swa and self.hot_swa.index.is_pinned(node))
 
     def _try_evict_leaf(self,
-                        candidate_heap: list[tuple[float, int, Node]],
+                        deferred: list[tuple[float, Node]],
                         evicted_blocks: list[int]) -> tuple[bool, Node | None]:
-        while len(candidate_heap) > 0:
-            _, _, leaf = heapq.heappop(candidate_heap)
+        while self._evict_heap:
+            access_time, _, leaf = heapq.heappop(self._evict_heap)
+            self._in_heap.discard(leaf)
             if leaf not in self.leaves:
                 continue
             if not self._is_leaf_eviction_candidate(leaf):
                 self.leaves.discard(leaf)
                 continue
-            if self._is_pinned(leaf):
+            cur_time = float(self.allocator.get_access_time(leaf.block_id))
+            if cur_time > access_time:
+                heapq.heappush(self._evict_heap, (cur_time, id(leaf), leaf))
+                self._in_heap.add(leaf)
                 continue
-            if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
+            if self._is_pinned(leaf) or int(self.allocator.get_ref_count(leaf.block_id)) != 1:
+                deferred.append((cur_time, leaf))
                 continue
             break
         else:
@@ -99,13 +120,11 @@ class KVBlockLifecycle:
         self.leaves.discard(leaf)
         return True, parent
 
-    def _add_parent_leaf_candidate(self, candidate_heap: list[tuple[float, int, Node]], parent: Node):
-        if not self._is_attached_leaf(parent) or parent in self.leaves:
+    def _add_parent_leaf_candidate(self, parent: Node):
+        if not self._is_attached_leaf(parent):
             return
         self.leaves.add(parent)
-        if self.allocator.get_ref_count(parent.block_id) == 1:
-            access_time = self.allocator.get_access_time(parent.block_id)
-            heapq.heappush(candidate_heap, (access_time, id(parent), parent))
+        self._push_leaf(parent)
 
     def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
         """Count reclaimable leaves and ancestors without detaching them."""
@@ -137,42 +156,30 @@ class KVBlockLifecycle:
 
     def evict(self, max_num_blocks: int):
         """Evict least-recently-used trie-owned KV leaf blocks."""
-        if len(self.leaves) == 0:
+        if not self.leaves:
+            self._evict_heap.clear()
+            self._in_heap.clear()
             return 0
-
-        old_leaf_count = len(self.leaves)
-        candidates = [leaf for leaf in self.leaves if self._is_leaf_eviction_candidate(leaf)]
-        if len(candidates) != old_leaf_count:
-            self.leaves.intersection_update(candidates)
-            logger.debug('Dropped stale prefix-cache leaf candidates before eviction: old_count=%s new_count=%s',
-                         old_leaf_count, len(candidates))
-        if len(candidates) == 0:
-            return 0
-
-        # A ref count of one means only the trie owns the block.
-        candidate_blocks = np.array([leaf.block_id for leaf in candidates])
-        ref_counts = self.allocator.get_ref_count(candidate_blocks)
-        evictable_indices = (ref_counts == 1).nonzero()[0]
-        if len(evictable_indices) == 0:
-            return 0
-
-        access_times = self.allocator.get_access_time(candidate_blocks)
-        candidate_heap = [(access_times[index], id(candidates[index]), candidates[index])
-                          for index in evictable_indices]
-        heapq.heapify(candidate_heap)
 
         evicted_blocks: list[int] = []
-        while len(candidate_heap) > 0 and len(evicted_blocks) < max_num_blocks:
-            removed, parent = self._try_evict_leaf(candidate_heap, evicted_blocks)
-            if not removed:
-                break
-            if parent is None or parent.parent is None:
-                # Ignore the adapter root.
-                continue
-            if len(parent.children) == 0:
-                self._add_parent_leaf_candidate(candidate_heap, parent)
+        deferred: list[tuple[float, Node]] = []
+        try:
+            while self._evict_heap and len(evicted_blocks) < max_num_blocks:
+                removed, parent = self._try_evict_leaf(deferred, evicted_blocks)
+                if not removed:
+                    break
+                if parent is None or parent.parent is None:
+                    # Ignore the adapter root.
+                    continue
+                if len(parent.children) == 0:
+                    self._add_parent_leaf_candidate(parent)
+        finally:
+            for cur_time, leaf in deferred:
+                if leaf in self.leaves and leaf not in self._in_heap:
+                    heapq.heappush(self._evict_heap, (cur_time, id(leaf), leaf))
+                    self._in_heap.add(leaf)
 
-        if len(evicted_blocks) == 0:
+        if not evicted_blocks:
             return 0
         self.allocator.free(np.array(evicted_blocks))
         return len(evicted_blocks)

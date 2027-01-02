@@ -97,3 +97,91 @@ def test_receive_preserves_frozen_tail_and_pinned_leaf(ssm_scheduler, block_size
     assert admit(incoming, [], 0, require_all_blocks=True)
     assert trie.num_evicted_blocks == 2
     assert manager.get_num_free_gpu_blocks() == num_gpu_blocks
+
+
+def test_evict_lazy_heap_respects_updated_access_time(block_trie, scheduler):
+    block_mgr = scheduler.block_manager
+    allocator = block_trie.allocator
+    block_size = scheduler.cache_config.block_size
+
+    seqs = []
+    leaves = []
+    for sid in (1, 2, 3):
+        seq = scheduler.add_session(sid).add_sequence([sid] * block_size)
+        block_mgr.allocate(seq)
+        block_trie.allocate(seq)
+        seqs.append(seq)
+        leaves.append(seq.prefix_cache.trie_cursor)
+
+    # Refresh the oldest leaf so eviction must skip its stale heap entry and
+    # pick the true least-recently-used leaf instead.
+    base_ts = float(allocator.get_access_time(leaves[0].block_id))
+    allocator._log_mem.access_time[leaves[0].block_id] = int(base_ts) + 100
+    allocator._log_mem.access_time[leaves[1].block_id] = int(base_ts) + 10
+    allocator._log_mem.access_time[leaves[2].block_id] = int(base_ts) + 20
+
+    for seq in seqs:
+        block_mgr.free(seq)
+        seq.set_step(0)
+
+    assert block_trie.evict(1) == 1
+    assert leaves[1] not in block_trie.leaves
+    assert leaves[0] in block_trie.leaves
+    assert leaves[2] in block_trie.leaves
+
+
+def test_evict_lazy_heap_defers_busy_leaf_until_released(block_trie, scheduler):
+    block_mgr = scheduler.block_manager
+    allocator = block_trie.allocator
+    block_size = scheduler.cache_config.block_size
+
+    busy_seq = scheduler.add_session(1).add_sequence([1] * block_size)
+    idle_seq = scheduler.add_session(2).add_sequence([2] * block_size)
+    for seq in (busy_seq, idle_seq):
+        block_mgr.allocate(seq)
+        block_trie.allocate(seq)
+
+    busy_leaf = busy_seq.prefix_cache.trie_cursor
+    idle_leaf = idle_seq.prefix_cache.trie_cursor
+    base_ts = int(allocator.get_access_time(idle_leaf.block_id))
+    allocator._log_mem.access_time[busy_leaf.block_id] = base_ts + 1
+    allocator._log_mem.access_time[idle_leaf.block_id] = base_ts + 2
+
+    # Release only idle_seq first: busy_leaf has ref_count == 2 and must be
+    # deferred rather than dropped from the eviction heap.
+    block_mgr.free(idle_seq)
+    idle_seq.set_step(0)
+    assert block_trie.evict(1) == 1
+    assert idle_leaf not in block_trie.leaves
+    assert busy_leaf in block_trie.leaves
+
+    # Once busy_seq releases its reference, busy_leaf is still evictable.
+    block_mgr.free(busy_seq)
+    busy_seq.set_step(0)
+    assert block_trie.evict(1) == 1
+    assert busy_leaf not in block_trie.leaves
+
+
+def test_evict_examines_only_freed_leaves(block_trie, scheduler, monkeypatch):
+    block_mgr = scheduler.block_manager
+    block_size = scheduler.cache_config.block_size
+
+    for sid in range(1, 7):
+        seq = scheduler.add_session(sid).add_sequence([sid] * block_size)
+        block_mgr.allocate(seq)
+        block_trie.allocate(seq)
+        block_mgr.free(seq)
+        seq.set_step(0)
+
+    examined = 0
+    lifecycle = block_trie._kv_lifecycle
+    orig_check = lifecycle._is_leaf_eviction_candidate
+
+    def counted_check(node):
+        nonlocal examined
+        examined += 1
+        return orig_check(node)
+
+    monkeypatch.setattr(lifecycle, '_is_leaf_eviction_candidate', counted_check)
+    assert block_trie.evict(1) == 1
+    assert examined == 1
