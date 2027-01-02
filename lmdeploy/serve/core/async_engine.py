@@ -970,9 +970,54 @@ class AsyncEngine:
         weight_spans: list[list[int]] = []
         r3_keys: list[str] = []
         r3_arrays: list[Any] = []
+        r3_committed_rows: list[int] = []
         captured_r3_end = gen_config.routed_experts_start_len
         r3_delivered = False
         aborted = False
+        deferred_separator_outs: list[GenOut] = []
+
+        async def _empty_following():
+            if False:
+                yield None
+
+        async def rollback_deferred_tail(accepted_gen_len: int, seg_start_gen: int, handle) -> None:
+            nonlocal gen_len, captured_r3_end
+            deferred_separator_outs.clear()
+            unyielded = gen_len - accepted_gen_len
+            if unyielded <= 0:
+                return
+            gen_len = accepted_gen_len
+            del full_token_ids[input_len + gen_len:]
+            if detokenize_token_ids is not full_token_ids:
+                del detokenize_token_ids[len(detokenize_token_ids) - unyielded:]
+            rem = max(0, seg_start_gen - accepted_gen_len)
+            while rem > 0 and weight_spans:
+                take = min(rem, weight_spans[-1][1])
+                weight_spans[-1][1] -= take
+                rem -= take
+                if weight_spans[-1][1] == 0:
+                    weight_spans.pop()
+            target_r3_end = max(gen_config.routed_experts_start_len, input_len + gen_len - 1)
+            while r3_committed_rows and captured_r3_end > target_r3_end:
+                drop = captured_r3_end - target_r3_end
+                last_rows = r3_committed_rows[-1]
+                idx = len(r3_committed_rows) - 1
+                if drop >= last_rows:
+                    r3_committed_rows.pop()
+                    captured_r3_end -= last_rows
+                    if r3_arrays:
+                        r3_arrays.pop()
+                    else:
+                        old_key = r3_keys.pop(idx)
+                        await asyncio.shield(self._discard_routed_experts_keys([old_key]))
+                else:
+                    keep = last_rows - drop
+                    r3_committed_rows[-1] = keep
+                    captured_r3_end -= drop
+                    if r3_arrays:
+                        r3_arrays[-1] = r3_arrays[-1][:keep]
+                    else:
+                        r3_keys[idx] = await handle.trim_routed_experts(r3_keys[idx], keep)
 
         def decode_batch(batch: EngineOutput, rows: slice | None = None) -> GenOut:
             nonlocal state, response, gen_len
@@ -1058,6 +1103,8 @@ class AsyncEngine:
                     break
                 stale = self._if_session_stale(session, input_len)
                 if stale is not None:
+                    while deferred_separator_outs:
+                        yield deferred_separator_outs.pop(0)
                     finish('abort')
                     yield stale
                     return
@@ -1091,6 +1138,7 @@ class AsyncEngine:
                         logger.debug(f'[generate] session {session_id} started')
                     hit_stop_token = 0
                     read_ahead = None
+                    seg_deferred = False
                     async with self.safe_run(handle,
                                              session=session,
                                              recompute_prompt=request.recompute_prompt if is_first else None,
@@ -1133,33 +1181,54 @@ class AsyncEngine:
                             try:
                                 if is_error(outputs.status):
                                     break
-                                if hit_stop_token or not outputs.token_ids:
-                                    continue
-                                hit_stop_token = outputs.token_ids[-1] in stop_ids
-                                visible_len = len(outputs.token_ids) - hit_stop_token
                                 before_batch = gen_len
-                                if (content_stop is not None and visible_len > 1
-                                        and (state.prev_tokens is None
-                                             or state.read_offset != len(state.prev_tokens)
-                                             or not content_stop.can_skip_token_steps(
-                                                 outputs.token_ids[:visible_len]))):
-                                    steps = (slice(i, i + 1) for i in range(visible_len))
-                                else:
-                                    steps = (slice(None, -1) if hit_stop_token else None,)
-                                for rows in steps:
-                                    out = decode_batch(outputs, rows)
-                                    if (resolve_separator is not None and read_ahead is not None and out.response
-                                            and not out.response.strip('\n')
-                                            and content_stop.can_match_separator()):
-                                        offset = gen_len - before_batch
-                                        if state.emitted_prefix_chars:
-                                            # This ID already starts a non-newline UTF-8 character after separator.
-                                            offset -= 1
-                                        following = read_ahead.following_ids(outputs, offset, stop_ids)
-                                        await resolve_separator(following)
-                                    yield out
-                                    if content_stop is not None and content_stop.matched:
-                                        break
+                                if deferred_separator_outs and not seg_deferred:
+                                    assert resolve_separator is not None and read_ahead is not None
+                                    seg_deferred = await read_ahead.resolve(
+                                        resolve_separator, outputs, 0, stop_ids)
+                                    if not seg_deferred:
+                                        while deferred_separator_outs:
+                                            prev_out = deferred_separator_outs.pop(0)
+                                            yield prev_out
+                                            if content_stop is not None and content_stop.matched:
+                                                await rollback_deferred_tail(
+                                                    prev_out.generate_token_len, seg_start_gen, handle)
+                                                seg_start_gen = gen_len
+                                                before_batch = gen_len
+                                                break
+                                if content_stop is None or not content_stop.matched:
+                                    if hit_stop_token or not outputs.token_ids:
+                                        continue
+                                    hit_stop_token = outputs.token_ids[-1] in stop_ids
+                                    visible_len = len(outputs.token_ids) - hit_stop_token
+                                    before_batch = gen_len
+                                    if (content_stop is not None and visible_len > 1
+                                            and (state.prev_tokens is None
+                                                 or state.read_offset != len(state.prev_tokens)
+                                                 or not content_stop.can_skip_token_steps(
+                                                     outputs.token_ids[:visible_len]))):
+                                        steps = (slice(i, i + 1) for i in range(visible_len))
+                                    else:
+                                        steps = (slice(None, -1) if hit_stop_token else None,)
+                                    for rows in steps:
+                                        out = decode_batch(outputs, rows)
+                                        if seg_deferred:
+                                            deferred_separator_outs.append(out)
+                                            continue
+                                        if (resolve_separator is not None and read_ahead is not None and out.response
+                                                and not out.response.strip('\n')
+                                                and content_stop.can_match_separator()):
+                                            offset = gen_len - before_batch
+                                            if state.emitted_prefix_chars:
+                                                # This ID already starts a non-newline UTF-8 character after separator.
+                                                offset -= 1
+                                            if await read_ahead.resolve(resolve_separator, outputs, offset, stop_ids):
+                                                seg_deferred = True
+                                                deferred_separator_outs.append(out)
+                                                continue
+                                        yield out
+                                        if content_stop is not None and content_stop.matched:
+                                            break
 
                                 if (content_stop is None or not content_stop.matched
                                         or outputs.status == ResponseType.CANCEL):
@@ -1207,6 +1276,23 @@ class AsyncEngine:
                                      seg_outputs.error_msg or 'engine returned no error detail')
                         finish('error')
                         raise self._request_error_from_status(seg_status)
+                    will_suspend = (seg_status == ResponseType.SUSPENDED
+                                    and text_stop is None
+                                    and not hit_stop_token
+                                    and (input_logprobs_requested
+                                         or orig_max_new_tokens is None
+                                         or gen_len < orig_max_new_tokens))
+                    if deferred_separator_outs and not will_suspend:
+                        if resolve_separator is not None and seg_status != ResponseType.CANCEL:
+                            await resolve_separator(_empty_following())
+                        while deferred_separator_outs:
+                            prev_out = deferred_separator_outs.pop(0)
+                            yield prev_out
+                            if content_stop is not None and content_stop.matched and seg_status != ResponseType.CANCEL:
+                                text_stop = content_stop.matched
+                                await rollback_deferred_tail(prev_out.generate_token_len, seg_start_gen, handle)
+                                seg_start_gen = min(seg_start_gen, gen_len)
+                                break
                     seg_count = gen_len - seg_start_gen
                     seg_finish = self._finish_reason(seg_outputs, hit_stop_token, text_stop, stop_ids)
                     extra_stop_token = int(
@@ -1228,8 +1314,10 @@ class AsyncEngine:
                         needs_trim = bool(text_stop) or (seg_finish == 'stop' and not extra_stop_token)
                     if raw_routes is not None and seg_status in (
                             ResponseType.FINISH, ResponseType.CANCEL, ResponseType.SUSPENDED):
+                        has_prior_r3 = bool(r3_arrays) or any(k != raw_routes for k in r3_keys)
+                        discard_empty_r3 = seg_rows == 0 and (suspended or has_prior_r3)
                         if isinstance(raw_routes, str):
-                            if suspended and seg_rows == 0:
+                            if discard_empty_r3:
                                 await asyncio.shield(self._discard_routed_experts_keys([raw_routes]))
                                 if raw_routes in r3_keys:
                                     r3_keys.remove(raw_routes)
@@ -1240,10 +1328,10 @@ class AsyncEngine:
                                     r3_keys[r3_keys.index(raw_routes)] = key
                                 elif key not in r3_keys:
                                     r3_keys.append(key)
-                        elif not suspended:
-                            r3_arrays.append(raw_routes[:seg_rows] if needs_trim else raw_routes)
-                        elif seg_rows > 0:
-                            r3_arrays.append(raw_routes[:seg_rows])
+                                r3_committed_rows.append(seg_rows)
+                        elif not discard_empty_r3:
+                            r3_arrays.append(raw_routes[:seg_rows] if (needs_trim or suspended) else raw_routes)
+                            r3_committed_rows.append(seg_rows)
                     captured_r3_end += seg_rows
                     record_span(seg_version, seg_count + extra_stop_token)
                     if suspended:
@@ -1313,6 +1401,8 @@ class AsyncEngine:
                 # exit without resubmitting the cancelled request.
                 return
             if aborted:
+                while deferred_separator_outs:
+                    yield deferred_separator_outs.pop(0)
                 finish('abort')
                 yield GenOut('', input_len, gen_len, 'abort', token_ids=[], cached_tokens=cached_tokens)
                 return

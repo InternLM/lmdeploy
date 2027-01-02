@@ -35,10 +35,14 @@ def _gather_generated_ids(seqs: SeqList, sampling_inputs: SamplingInputs) -> np.
     if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
         return None
     batch = len(seqs)
-    spans = []
+    spans: list[tuple[int | None, int]] = []
     for seq in seqs:
-        prefix_len = min(seq.sampling_param.internal_output_prefix_len, seq.input_end_pos)
-        spans.append((seq.input_end_pos - prefix_len, prefix_len + seq.num_new_tokens))
+        raw_prefix = getattr(seq.sampling_param, 'internal_output_prefix_len', 0)
+        if raw_prefix > 0:
+            prefix_len = min(raw_prefix, seq.input_end_pos)
+            spans.append((seq.input_end_pos - prefix_len, prefix_len + seq.num_new_tokens))
+        else:
+            spans.append((None, seq.num_new_tokens))
     max_len = max((h_len for _, h_len in spans), default=0)
     if sampling_inputs.repetition_penalty is None and envs.repetition_window_size > 0:
         max_len = min(max_len, envs.repetition_window_size)
@@ -49,7 +53,10 @@ def _gather_generated_ids(seqs: SeqList, sampling_inputs: SamplingInputs) -> np.
         h_len = min(total_len, max_len)
         if h_len == 0:
             continue
-        h_ids = np.asarray(seq.valid_ids[start + total_len - h_len:start + total_len])
+        if start is None:
+            h_ids = np.asarray(seq.generated_ids[-h_len:])
+        else:
+            h_ids = np.asarray(seq.valid_ids[start + total_len - h_len:start + total_len])
         output[idx, -h_len:] = h_ids
     return output
 
@@ -200,13 +207,18 @@ class ARSamplingStrategy(SamplingStrategy):
         for ctx, seq in zip(session_ctx, seqs):
             if seq.sampling_param.response_format is None:
                 continue
-            prefix_len = min(seq.sampling_param.internal_output_prefix_len, seq.input_end_pos)
-            if prefix_len > 0 or seq.num_new_tokens:
+            raw_prefix = getattr(seq.sampling_param, 'internal_output_prefix_len', 0)
+            if raw_prefix > 0:
+                prefix_len = min(raw_prefix, seq.input_end_pos)
                 start = seq.input_end_pos - prefix_len
                 end = start + prefix_len + (1 if seq.num_new_tokens else 0)
                 ids = np.asarray(seq.valid_ids[start:end])
-                if len(ids):
-                    ctx['initial_token_ids'] = tuple(int(t) for t in ids)
+            elif seq.num_new_tokens:
+                ids = np.asarray(seq.generated_ids[:1])
+            else:
+                continue
+            if len(ids):
+                ctx['initial_token_ids'] = tuple(int(t) for t in ids)
 
         # repetition ngram
         max_repetition_ngram_size = max(repetition_ngram_sizes)

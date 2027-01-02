@@ -34,6 +34,11 @@ _DEFAULT_WORKER_RELEASE_TIMEOUT = 5.0
 _KV_CONNECTOR_WORKER_RELEASE_TIMEOUT = 45.0
 
 
+def _silence_unretrieved_exception(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
 def _get_master_addr():
     """Get master addr."""
     addr = _envs.dist_master_addr
@@ -717,10 +722,14 @@ class RayExecutor(ExecutorBase):
                 and cache_inputs is not None
                 and (cache_inputs.hot_swa_commit_plan or cache_inputs.hot_swa_flush_plan
                      or cache_inputs.hot_swa_restore_plan)):
-            # Keep the normal one-batch overlap. The driver also joins this
-            # receipt when consuming the last output with no next dispatch.
-            receipt = asyncio.gather(*self._prev_out)
-            self._prev_out = [receipt]
+            # Keep the normal one-batch overlap while retaining per-rank futures
+            # so sleep() drains every worker before freeing inputs.
+            rank_futures = [asyncio.ensure_future(ref) for ref in self._prev_out]
+            for fut in rank_futures:
+                fut.add_done_callback(_silence_unretrieved_exception)
+            self._prev_out = rank_futures
+            receipt = asyncio.gather(*rank_futures)
+            receipt.add_done_callback(_silence_unretrieved_exception)
             return receipt
 
     async def get_output_async(self):

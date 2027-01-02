@@ -2759,3 +2759,278 @@ def test_non_streaming_anthropic_messages_abort_after_resume_discards_routed_exp
             assert discarded == ['k-seg0', 'k-seg1']
 
     asyncio.run(run())
+
+
+def test_sampling_strategy_uses_generated_ids_without_input_end_pos_when_no_replay_prefix():
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy, _gather_generated_ids
+
+    # 1) Minimal SimpleNamespace fixtures without input_end_pos / valid_ids (matching DSpark tests),
+    #    including a 0-new-token fixture that also omits generated_ids.
+    param = SamplingParam(repetition_penalty=1.2)
+    empty_seq = SimpleNamespace(
+        session=SimpleNamespace(session_id=1),
+        seq_id=1,
+        sampling_param=param,
+        num_valid_ids=4,
+        num_new_tokens=0,
+    )
+    gen_seq = SimpleNamespace(
+        session=SimpleNamespace(session_id=2),
+        seq_id=2,
+        sampling_param=param,
+        num_valid_ids=6,
+        num_new_tokens=2,
+        generated_ids=np.array([11, 12], dtype=np.int64),
+    )
+    si = SamplingInputs(repetition_penalty=torch.tensor([1.2, 1.2]), max_repetition_ngram_size=0)
+    assert _gather_generated_ids([empty_seq], si).shape == (1, 0)
+    assert _gather_generated_ids([empty_seq, gen_seq], si).tolist() == [[-1, -1], [11, 12]]
+
+    # 2) Mixed batch: a normal SimpleNamespace sequence (prefix_len=0) alongside a resumed
+    #    SchedulerSequence (internal_output_prefix_len=2).
+    scheduler = Scheduler(
+        SchedulerConfig(max_batches=4, max_session_len=64),
+        CacheConfig(max_batches=4, block_size=8, num_cpu_blocks=16, num_gpu_blocks=16, cache_max_entry_count=0.8),
+        SequenceMeta(8, strategy=ARSequenceStrategy()),
+    )
+    resumed = scheduler.add_session(3).add_sequence(np.array([1, 2, 3, 4, 5, 6]))
+    resumed.sampling_param.repetition_penalty = 1.2
+    resumed.sampling_param.internal_output_prefix_len = 2
+    assert _gather_generated_ids([gen_seq, resumed], si).tolist() == [[11, 12], [5, 6]]
+
+    # 3) Guided decoding PD first-token import without input_end_pos when internal_output_prefix_len == 0.
+    pd_seq = SimpleNamespace(
+        session=SimpleNamespace(session_id=4),
+        seq_id=4,
+        sampling_param=SamplingParam(response_format={'type': 'json_object'}),
+        num_valid_ids=3,
+        valid_ids=np.array([1, 2, 99], dtype=np.int64),
+        num_new_tokens=1,
+        generated_ids=np.array([99], dtype=np.int64),
+    )
+    out_inputs = ARSamplingStrategy(0).make_sampling_inputs([pd_seq])
+    assert out_inputs.session_ctx[0]['initial_token_ids'] == (99, )
+
+
+def test_ray_executor_hot_swa_sleep_waits_for_all_ranks_on_single_rank_failure(monkeypatch):
+    pytest.importorskip('ray')
+    from collections import deque
+
+    from lmdeploy.pytorch.engine.executor import ray_executor as ray_executor_module
+
+    async def run():
+        events = []
+        failed_rank0 = asyncio.get_running_loop().create_future()
+        failed_rank0.set_exception(RuntimeError('rank0 hot-swa dispatch failed'))
+        rank1_release = asyncio.Event()
+
+        async def slow_rank1():
+            await rank1_release.wait()
+            events.append('rank1_done')
+
+        executor = ray_executor_module.RayExecutor.__new__(ray_executor_module.RayExecutor)
+        executor.dag = object()
+        executor._prev_inputs = None
+        executor._prev_out = None
+        executor._local_ipc = None
+        executor._output_steps = deque()
+        executor._kv_output_aggregator = SimpleNamespace(clear=lambda: events.append('clear_agg'))
+        executor.workers = [
+            SimpleNamespace(forward_async=SimpleNamespace(remote=lambda _x: failed_rank0)),
+            SimpleNamespace(forward_async=SimpleNamespace(remote=lambda _x: slow_rank1())),
+        ]
+
+        async def collective_rpc_async(method, args):
+            events.append(('rpc', method, args))
+
+        executor.collective_rpc_async = collective_rpc_async
+        monkeypatch.setattr(ray_executor_module.ray, 'put', lambda x: 'hot-swa-inputs')
+        monkeypatch.setattr(
+            ray_executor_module.ray.internal, 'free', lambda refs, local_only=False: events.append(('free', refs)))
+
+        cache_inputs = SimpleNamespace(
+            ssm_state_access_id=None,
+            pd_export=False,
+            pd_forward_id=None,
+            hot_swa_commit_plan=(1, ),
+            hot_swa_flush_plan=(),
+            hot_swa_restore_plan=(),
+        )
+        receipt = await executor.forward_async({'cache_inputs': cache_inputs})
+        assert receipt is not None
+        assert len(executor._prev_out) == 2
+
+        sleep_task = asyncio.create_task(executor.sleep())
+        await asyncio.sleep(0.02)
+        # Rank 0 already failed, but rank 1 is still pending: sleep() must NOT free inputs or send sleep RPC yet.
+        assert not sleep_task.done() and events == []
+
+        rank1_release.set()
+        await asyncio.wait_for(sleep_task, timeout=1)
+        assert events.index('rank1_done') < events.index(('free', 'hot-swa-inputs'))
+        assert events.index(('free', 'hot-swa-inputs')) < events.index(('rpc', 'sleep', (1, )))
+        assert executor._prev_out is None and executor._prev_inputs is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('suspend_after', [1, 2])
+@pytest.mark.parametrize('stream', [False, True])
+def test_glm_separator_stop_preserves_boundary_across_suspension(suspend_after, stream):
+    from tokenizers import AddedToken, decoders, models, pre_tokenizers
+    from tokenizers import Tokenizer as HFTokenizer
+    from transformers import PreTrainedTokenizerFast
+
+    from lmdeploy.serve.core.content_stop import ChatContentStop
+    from lmdeploy.serve.openai.protocol import ChatCompletionRequest
+    from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+    from lmdeploy.tokenizer import HuggingFaceTokenizer
+
+    special = {'<|endoftext|>'}
+    control_tags = {'<think>', '</think>', '<tool_call>', '</tool_call>',
+                    '<arg_key>', '</arg_key>', '<arg_value>', '</arg_value>'}
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    for piece in ('get', 'hi'):
+        vocab.setdefault(piece, len(vocab))
+    backend = HFTokenizer(models.BPE(vocab, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    ordinary = HFTokenizer.from_str(backend.to_str())
+    for tag in sorted(special | control_tags):
+        tok = AddedToken(tag, normalized=False, special=tag in special)
+        if tok.special:
+            backend.add_special_tokens([tok])
+        else:
+            backend.add_tokens([tok])
+    hf_tok = PreTrainedTokenizerFast(tokenizer_object=backend, clean_up_tokenization_spaces=False)
+    hf_tok.add_special_tokens({
+        'additional_special_tokens': [AddedToken(t, normalized=False, special=True) for t in sorted(special)],
+    })
+    lm_tok = object.__new__(HuggingFaceTokenizer)
+    lm_tok.model = hf_tok
+
+    def ctl(s):
+        return [hf_tok.get_vocab()[s]]
+
+    def enc(s):
+        return ordinary.encode(s).ids
+    eos_id = ctl('<|endoftext|>')[0]
+    call = (ctl('<tool_call>') + enc('get') + ctl('<arg_key>') + enc('q')
+            + ctl('</arg_key>') + ctl('<arg_value>') + enc('hi')
+            + ctl('</arg_value>') + ctl('</tool_call>'))
+    nl = enc('\n')
+    x_tok = enc('X')
+    expected_ids = call + nl + nl
+
+    async def run_case(stop_words, seg0_tokens, seg1_tokens):
+        class _GlmParser(BaseResponseParser):
+            pass
+
+        _GlmParser.set_parsers(None, 'glm47', hf_tok)
+        req = ChatCompletionRequest(
+            model='glm',
+            messages=[{'role': 'user', 'content': 'hi'}],
+            stream=stream,
+            stop=stop_words,
+            tools=[{'type': 'function', 'function': {'name': 'get', 'parameters': {'type': 'object'}}}],
+            return_token_ids=True,
+            logprobs=True,
+            return_routed_experts=True,
+            chat_template_kwargs={'enable_thinking': False},
+        )
+        parser = _GlmParser(req)
+        cfg = GenerationConfig(
+            max_new_tokens=32,
+            stop_token_ids=[eos_id],
+            skip_special_tokens=True,
+            logprobs=1,
+            return_routed_experts=True,
+        )
+        parser.bind_generation_config(cfg)
+        stop = ChatContentStop(stop_words, False, parser.preview_stop_text, parser.resolve_content_separator)
+
+        handle = _Handle()
+        seg_calls = 0
+
+        @asynccontextmanager
+        async def safe_run(h, *, session, input_ids, gen_config, **kwargs):
+            nonlocal seg_calls
+            seg_calls += 1
+            call_idx = seg_calls
+
+            async def gen():
+                if call_idx == 1:
+                    for tok in seg0_tokens:
+                        yield EngineOutput(ResponseType.SUCCESS, [tok], logprobs=[{tok: -0.1}])
+                    ae.policy_version = 1
+                    yield EngineOutput(ResponseType.SUSPENDED, [], routed_experts='k-seg0')
+                else:
+                    for tok in seg1_tokens:
+                        yield EngineOutput(ResponseType.SUCCESS, [tok], logprobs=[{tok: -0.2}])
+                    yield EngineOutput(ResponseType.FINISH, [eos_id], routed_experts='k-seg1')
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.tokenizer = lm_tok
+        session = _make_session(handle)
+        prep = PreprocessedRequest(
+            session=session,
+            inputs={'input_ids': ctl('<think>')},
+            input_token_len=1,
+            gen_config=cfg,
+            adapter_name=None,
+        )
+        runner = ChatRunner(
+            req, parser, cfg, session, ae.generate(prep, content_stop=stop), ae.session_mgr,
+            engine=ae, content_stop=stop,
+        )
+        if stream:
+            chunks = [c async for c in runner.stream()]
+            out_ids = [t for c in chunks for t in c.token_ids]
+            out_lps = [lp for c in chunks for lp in (c.logprobs or [])]
+            return out_ids, out_lps, chunks[-1], handle
+        res = await runner.collect()
+        return res.token_ids, res.logprobs, res, handle
+
+    # 1) Reinerzhou repro: </tool_call>\n\nX with stop=["\n\n"], suspending after 1st or 2nd newline.
+    if suspend_after == 1:
+        seg0, seg1 = call + nl, nl + x_tok
+        expected_spans = [[0, len(call) + 1], [1, 1]]
+    else:
+        seg0, seg1 = call + nl + nl, x_tok
+        expected_spans = [[0, len(expected_ids)]]
+    out_ids, out_lps, last, handle = asyncio.run(run_case(['\n\n'], seg0, seg1))
+    assert out_ids == expected_ids
+    assert len(out_lps) == len(expected_ids)
+    assert last.finish_reason == 'stop'
+    assert last.stop_sequence == '\n\n'
+    assert last.generate_token_len == len(expected_ids)
+    assert last.weight_version_spans == expected_spans
+    if suspend_after == 2:
+        # New policy segment accepted 0 tokens: its R3 key must be discarded rather than kept as 0-row.
+        assert last.routed_experts == 'k-seg0'
+        assert 'k-seg1' in handle.discarded
+
+    # 2) Same suspension, but resumed segment starts a second <tool_call>: must NOT trigger stop=["\n\n"].
+    seg0_tool = call + (nl if suspend_after == 1 else nl + nl)
+    seg1_tool = (nl + call) if suspend_after == 1 else call
+    tool_ids, tool_lps, tool_last, _ = asyncio.run(run_case(['\n\n'], seg0_tool, seg1_tool))
+    assert tool_ids == call + nl + nl + call
+    assert len(tool_lps) == len(tool_ids)
+    assert tool_last.stop_sequence is None
+    assert tool_last.finish_reason == 'tool_calls'
+
+    # 3) Single-newline stop=["\n"] suspended after TWO newlines before X: rolls back unyielded 2nd newline.
+    if suspend_after == 2 and not stream:
+        s1_ids, s1_lps, s1_last, s1_handle = asyncio.run(run_case(['\n'], call + nl + nl, x_tok))
+        assert s1_ids == call + nl
+        assert len(s1_lps) == len(call) + 1
+        assert s1_last.stop_sequence == '\n'
+        assert s1_last.generate_token_len == len(call) + 1
+        assert s1_last.weight_version_spans == [[0, len(call) + 1]]
+        assert s1_handle.trimmed and s1_handle.trimmed[0] == ('k-seg0', len(call) + 1)
+        assert 'k-seg1' in s1_handle.discarded
