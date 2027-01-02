@@ -41,11 +41,14 @@ class RecomputeEvictionHelper:
         *,
         require_runtime_state: bool = True,
         require_all_blocks: bool = False,
+        reserve_blocks: int = 0,
     ) -> bool:
         """Admit KV alone for block-only loads, KV and runtime state for model
         work."""
         block_manager = self.block_manager
-        num_required_blocks = block_manager.num_required_blocks(seq, prealloc_size)
+        num_required_blocks = (
+            block_manager.num_required_blocks(seq, prealloc_size) + reserve_blocks
+        )
         # Receive retries must not drop sequence ownership or evict checkpoints
         # and trie paths when even reclaiming all candidates would fall short.
         if require_all_blocks:

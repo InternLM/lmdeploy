@@ -1368,3 +1368,89 @@ def test_chunk_chain_budget_survives_load_changes(start_busy, budget_enabled):
     assert rows == [replacement]
     assert payload['inputs'].max_q_seqlen == (block if budget_enabled and not start_busy else 2 * block)
     scheduler.shutdown()
+
+
+def test_prefill_reserves_one_block_per_decoding_sequence():
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    block_size = 4
+    seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
+    cache_config = CacheConfig(
+        max_batches=4,
+        block_size=block_size,
+        num_cpu_blocks=4,
+        num_gpu_blocks=3,
+        enable_prefix_caching=False,
+    )
+    scheduler_config = SchedulerConfig(max_batches=4, max_session_len=128)
+    scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
+
+    # First sequence arrives on an idle engine (reserve=0): admitted using 1 block.
+    decoding = scheduler.add_session(1).add_sequence([1] * block_size)
+    assert scheduler.schedule(is_prefill=True).running == [decoding]
+    scheduler.activate_seqs([decoding])
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+
+    # Second sequence needs 2 blocks; admitting it would leave 0 free blocks for
+    # the active decoding sequence, so it must wait.
+    waiter = scheduler.add_session(2).add_sequence([2] * (2 * block_size))
+    assert scheduler.schedule(is_prefill=True).running == []
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+
+    # Active decoding sequence can now grow by 1 block without preemption.
+    assert scheduler.schedule_running([decoding], num_required_tokens=1) == [True]
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 1
+
+    # Once the decoding sequence finishes, reserve returns to 0 and waiter fits.
+    scheduler.end_session(1)
+    assert scheduler.schedule(is_prefill=True).running == [waiter]
+
+
+def test_prefill_with_no_decoding_sequences_can_use_full_pool():
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    block_size = 4
+    seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
+    cache_config = CacheConfig(
+        max_batches=4,
+        block_size=block_size,
+        num_cpu_blocks=4,
+        num_gpu_blocks=2,
+        enable_prefix_caching=False,
+    )
+    scheduler_config = SchedulerConfig(max_batches=4, max_session_len=128)
+    scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
+
+    seq = scheduler.add_session(1).add_sequence([1] * (2 * block_size))
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
+
+
+def test_prefill_reserve_keeps_stopped_blocks_when_unmet():
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    block_size = 4
+    seq_meta = SequenceMeta(block_size, strategy=ARSequenceStrategy())
+    cache_config = CacheConfig(
+        max_batches=4,
+        block_size=block_size,
+        num_cpu_blocks=4,
+        num_gpu_blocks=3,
+        enable_prefix_caching=False,
+    )
+    scheduler_config = SchedulerConfig(max_batches=4, max_session_len=128)
+    scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
+
+    decoding = scheduler.add_session(1).add_sequence([1] * block_size)
+    stopped = scheduler.add_session(2).add_sequence([2] * block_size)
+    assert scheduler.schedule(is_prefill=True).running == [decoding, stopped]
+    scheduler.activate_seqs([decoding, stopped])
+    stopped.state.stop()
+    assert len(stopped.logical_blocks) == 1
+
+    # Waiter needs 2 blocks + 1 decode reserve = 3 blocks, but total free + stopped
+    # is only 2 blocks. Stopped sequence must not be evicted for a doomed admission.
+    waiter = scheduler.add_session(3).add_sequence([3] * (2 * block_size))
+    assert scheduler.schedule(is_prefill=True).running == []
+    assert len(stopped.logical_blocks) == 1
+    assert waiter.status == MessageStatus.WAITING
