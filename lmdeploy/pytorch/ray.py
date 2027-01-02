@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
+import sys
 import time
 
 import ray
@@ -78,9 +79,10 @@ def _wait_until_pg_ready(current_placement_group: PlacementGroup):
                          '`ray status` to make sure the cluster has enough resources.') from None
 
 
-def _get_obj_store_memory(dp: int = 1):
-    """Get obj store memory."""
-    import psutil
+def _get_obj_store_memory(dp: int = 1) -> int:
+    """Size the object store using Ray's container-aware memory limits."""
+    from ray._private.ray_constants import REQUIRE_SHM_SIZE_THRESHOLD
+    from ray._private.utils import estimate_available_memory, get_shared_memory_bytes
     DEFAULT_OBJECT_STORE_MEMORY_PROPORTION = os.getenv('RAY_DEFAULT_OBJECT_STORE_MEMORY_PROPORTION', '0.3')
     DEFAULT_OBJECT_STORE_MEMORY_PROPORTION = float(DEFAULT_OBJECT_STORE_MEMORY_PROPORTION)
     DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES = os.getenv('RAY_DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES', None)
@@ -88,9 +90,12 @@ def _get_obj_store_memory(dp: int = 1):
         DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES = 80 * (10**9)
     else:
         DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES = int(DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES)
-    total_mem = psutil.virtual_memory().total
-    obj_store_mem = int(total_mem * DEFAULT_OBJECT_STORE_MEMORY_PROPORTION)
+    obj_store_mem = int(estimate_available_memory() * DEFAULT_OBJECT_STORE_MEMORY_PROPORTION)
     obj_store_mem = min(DEFAULT_OBJECT_STORE_MAX_MEMORY_BYTES, obj_store_mem)
+    if sys.platform in ('linux', 'linux2'):
+        # Match Ray's default cap, including its disk fallback for small /dev/shm mounts.
+        shm_cap = max(REQUIRE_SHM_SIZE_THRESHOLD, int(get_shared_memory_bytes() * 0.95))
+        obj_store_mem = min(shm_cap, obj_store_mem)
     if dp > 1:
         obj_store_mem = obj_store_mem // min(8, dp)
     return obj_store_mem
