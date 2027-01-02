@@ -258,6 +258,38 @@ def test_end_during_dispatch_defers_pages_until_matching_output_or_worker_drain(
     assert pages.get_num_free_gpu_blocks() == free + 2
 
 
+def test_state_only_pd_completion_wakes_migration():
+    from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+    from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+    from tests.pytorch.paging.test_pd_coordinator import make_stateful_pd_scheduler
+
+    scheduler = make_stateful_pd_scheduler()
+    loop, _, _, _ = make_transfer(None, admit=False, decode_scheduler=scheduler)
+    seq = scheduler.add_session(3).add_sequence([1])
+    scheduler.state_manager.allocate(seq)
+    slot = seq.logical_state
+    lifecycle = scheduler.sequence_lifecycle
+    forward = lifecycle.submit_pd_forward([seq])
+    scheduler.end_session(seq.session_id)
+
+    assert not lifecycle._pd_deferred
+    assert list(lifecycle._pd_deferred_states[forward]) == [slot]
+    assert scheduler.has_migration_waiting()
+    loop._sleep_requested = True
+    loop._finish_forward_output = lambda *_: None
+    loop.migration_event.clear()
+
+    async def output():
+        return BatchedOutputs(None, None, pd_forward_id=forward)
+
+    loop.executor.get_output_async = output
+    payload = dict(inputs=None, delta=None, cache_inputs=CacheCheckpointInputs(pd_forward_id=forward))
+    asyncio.run(loop._main_loop_get_outputs([seq], payload))
+
+    assert loop.migration_event.is_set()
+    assert scheduler.state_manager.allocate_state() == slot
+
+
 @pytest.mark.parametrize('max_new_tokens', [1, 2])
 def test_received_first_token_logprobs_use_normal_response_assembly(max_new_tokens):
     async def run():
