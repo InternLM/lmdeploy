@@ -484,9 +484,11 @@ class _PrefillAdmissionAttempt:
                  batch_prefill_tokens: int,
                  batch_has_prefill: bool,
                  turn_policy: _PrefillTurnPolicy,
-                 token_budget: int | None = None):
+                 token_budget: int | None = None,
+                 decode_reserve_blocks: int = 0):
         self.prefill_scheduler = prefill_scheduler
         self.token_budget = token_budget
+        self.decode_reserve_blocks = decode_reserve_blocks
         self.seq = seq
         self.stopped = stopped
         self.evictable_waiting = evictable_waiting
@@ -835,9 +837,18 @@ class _PrefillAdmissionAttempt:
     def _try_make_capacity(self, alloc_size: int):
         """Reclaim stopped or skipped waiters until this sequence can run."""
         prefill = self.prefill_scheduler
+        evictable = list(self._evictable_sequences())
+        if self.decode_reserve_blocks:
+            return prefill.eviction_helper.try_make_capacity_for(
+                self.seq,
+                evictable,
+                alloc_size,
+                require_all_blocks=True,
+                reserve_blocks=self.decode_reserve_blocks,
+            )
         return prefill.eviction_helper.try_make_capacity_for(
             self.seq,
-            list(self._evictable_sequences()),
+            evictable,
             alloc_size,
         )
 
@@ -1042,6 +1053,7 @@ class _PrefillScheduler:
                 skipped_waiting.append(seq)
                 continue
             evictable_waiting = skipped_waiting + waiting
+            decode_reserve_blocks = 0 if self.block_trie.enabled else num_running
             admission = _PrefillAdmissionAttempt(
                 self,
                 seq,
@@ -1052,6 +1064,7 @@ class _PrefillScheduler:
                 batch_has_prefill=bool(running),
                 turn_policy=turn_policy,
                 token_budget=token_budget,
+                decode_reserve_blocks=decode_reserve_blocks,
             ).run()
 
             if admission.action is _PrefillAdmissionAction.LOAD_STARTED:
