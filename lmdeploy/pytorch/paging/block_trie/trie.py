@@ -871,7 +871,7 @@ class BlockTrie:
         if len(blocks):
             self.allocator.free(blocks)
         self._roots.clear()
-        self._kv_lifecycle.leaves.clear()
+        self._kv_lifecycle.clear()
 
     def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
         """Check GPU capacity after candidate releases without changing
